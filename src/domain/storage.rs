@@ -1000,10 +1000,11 @@ impl LoadedConfigs {
         });
 
         let env_context = paths.load_env_context();
-        let outcome = crate::domain::reconcile::reconcile_harnesses_with_env(
+        let outcome = crate::domain::reconcile::reconcile_harnesses_pinned(
             &self.mcp.mcps,
             &enabled_servers,
             Some(&env_context),
+            &self.pinned_servers,
         );
         if !outcome.conflicts.is_empty() {
             return Err(HeadlessSyncError::Conflicted(outcome.conflicts));
@@ -1760,6 +1761,44 @@ url = "https://mcp.docs.astro.build/mcp"
         let claude = fs::read_to_string(&paths.claude_json).unwrap();
         assert!(claude.contains("${GH_TOKEN}"));
         assert!(!claude.contains("ghp_legacy"));
+    }
+
+    #[test]
+    fn sync_headless_pushes_a_hand_edit_of_mcp_toml_instead_of_reverting_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = StoragePaths::in_dir(dir.path());
+
+        let mut loaded = LoadedConfigs::default();
+        loaded.mcp.mcps.insert(
+            "ssh".to_string(),
+            McpServerConfig::new_stdio("ssh-mcp", vec![]),
+        );
+        loaded
+            .save_all(&paths, &loaded.mcp.mcps.clone())
+            .expect("save_all");
+
+        // Hand edit: every harness still holds the old definition.
+        let mcp = fs::read_to_string(&paths.mcp_toml).unwrap();
+        fs::write(
+            &paths.mcp_toml,
+            format!("{mcp}\n[mcps.ssh.env]\nMAGA_PROBE_TEST = \"1\"\n"),
+        )
+        .unwrap();
+
+        let mut reloaded = LoadedConfigs::load(&paths).expect("reload");
+        assert!(reloaded.pinned_servers.contains("ssh"));
+        assert!(reloaded.sync_headless(&paths, false).expect("sync"));
+
+        assert!(
+            fs::read_to_string(&paths.mcp_toml)
+                .unwrap()
+                .contains("MAGA_PROBE_TEST")
+        );
+        assert!(
+            fs::read_to_string(&paths.claude_json)
+                .unwrap()
+                .contains("MAGA_PROBE_TEST")
+        );
     }
 
     #[test]

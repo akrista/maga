@@ -9,7 +9,7 @@ use crate::domain::model::{
 };
 use crate::domain::opencode::OpenCodeDocument;
 use crate::domain::plugins::{HarnessPlugin, PluginsLedger, discover_all_harness_plugins};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -266,6 +266,14 @@ impl StoragePaths {
             .join(".env.local")
     }
 
+    /// Copy of `mcp.toml` as maga last wrote it; diffing against it reveals hand edits.
+    pub fn mcp_baseline_path(&self) -> PathBuf {
+        self.mcp_toml
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".mcp.synced.toml")
+    }
+
     pub fn dotenv_search_paths(&self) -> Vec<PathBuf> {
         if self.isolated {
             return self
@@ -292,6 +300,22 @@ impl StoragePaths {
     pub fn load_env_context(&self) -> BTreeMap<String, String> {
         crate::domain::model::load_env_context(&self.dotenv_search_paths())
     }
+}
+
+/// Servers whose definition in `mcp` differs from the copy maga last wrote at `baseline`.
+/// Servers missing from the baseline (new ones) are not pinned; no readable baseline pins nothing.
+fn hand_edited_servers(mcp: &McpRegistry, baseline: &Path) -> BTreeSet<String> {
+    let Some(previous) = fs::read_to_string(baseline)
+        .ok()
+        .and_then(|text| McpRegistry::from_toml_str(&text).ok())
+    else {
+        return BTreeSet::new();
+    };
+    mcp.mcps
+        .iter()
+        .filter(|(name, cfg)| previous.mcps.get(*name).is_some_and(|old| old != *cfg))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// Inserts or updates `KEY="value"` lines in a dotenv file, keeping every other line.
@@ -460,6 +484,8 @@ pub struct LoadedConfigs {
     /// Servers whose secrets were written literally into a harness config on the last sync
     /// (the harness has no documented env/file mechanism).
     pub secret_literals: BTreeMap<HarnessKind, Vec<String>>,
+    /// Servers whose `mcp.toml` definition differs from what maga last wrote (edited by hand).
+    pub pinned_servers: BTreeSet<String>,
 }
 
 impl LoadedConfigs {
@@ -642,6 +668,8 @@ impl LoadedConfigs {
             crate::domain::refs::RefsRegistry::default()
         };
 
+        let pinned_servers = hand_edited_servers(&mcp, &paths.mcp_baseline_path());
+
         Ok(Self {
             config,
             config_exists,
@@ -664,6 +692,7 @@ impl LoadedConfigs {
             grok,
             opencode,
             secret_literals: BTreeMap::new(),
+            pinned_servers,
         })
     }
 
@@ -797,6 +826,9 @@ impl LoadedConfigs {
         }
 
         write_atomic_with_backup(&paths.mcp_toml, &mcp_str)?;
+        // Best effort: without a baseline, hand edits are simply not protected.
+        let _ = fs::write(paths.mcp_baseline_path(), &mcp_str);
+        self.pinned_servers.clear();
         self.mcp_exists = true;
         self.mcp_had_spaced_keys = false;
 
@@ -927,10 +959,11 @@ impl LoadedConfigs {
         });
 
         let env_context = paths.load_env_context();
-        let mut status = crate::domain::reconcile::evaluate_convergence_with_env(
+        let mut status = crate::domain::reconcile::evaluate_convergence_pinned(
             &self.mcp.mcps,
             &enabled_servers,
             Some(&env_context),
+            &self.pinned_servers,
         );
         if let crate::domain::reconcile::ConvergenceStatus::Converged = status
             && any_missing_file
@@ -1086,6 +1119,27 @@ pub fn write_atomic_with_backup(target: &Path, content: &str) -> Result<(), Stri
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn hand_edited_servers_pins_only_changed_servers_known_to_the_baseline() {
+        let dir = tempdir().expect("create tempdir");
+        let paths = StoragePaths::in_dir(dir.path());
+        let baseline = paths.mcp_baseline_path();
+        let written = "[mcps.ssh]\nenabled = true\ntransport = \"stdio\"\ncommand = \"ssh-mcp\"\n\n\
+                       [mcps.docs]\nenabled = true\ntransport = \"http\"\nurl = \"https://docs.example/mcp\"\n";
+        let edited = format!(
+            "{written}\n[mcps.ssh.env]\nSSH_AUTH_SOCK = \"pipe\"\n\n\
+                              [mcps.fresh]\nenabled = true\ntransport = \"stdio\"\ncommand = \"fresh\"\n"
+        );
+        let current = McpRegistry::from_toml_str(&edited).expect("parse edited registry");
+
+        // No baseline yet: nothing is protected.
+        assert!(hand_edited_servers(&current, &baseline).is_empty());
+
+        fs::write(&baseline, written).expect("write baseline");
+        let pinned = hand_edited_servers(&current, &baseline);
+        assert_eq!(pinned, BTreeSet::from(["ssh".to_string()]));
+    }
 
     #[test]
     fn resolves_refs_paths_and_persists_refs_registry() {

@@ -270,7 +270,17 @@ pub fn evaluate_convergence_with_env(
     harnesses: &[(HarnessKind, BTreeMap<String, McpServerConfig>)],
     env: Option<&BTreeMap<String, String>>,
 ) -> ConvergenceStatus {
-    let outcome = reconcile_harnesses_with_env(maga, harnesses, env);
+    evaluate_convergence_pinned(maga, harnesses, env, &BTreeSet::new())
+}
+
+/// [`evaluate_convergence_with_env`] honouring servers pinned by a hand edit of `mcp.toml`.
+pub fn evaluate_convergence_pinned(
+    maga: &BTreeMap<String, McpServerConfig>,
+    harnesses: &[(HarnessKind, BTreeMap<String, McpServerConfig>)],
+    env: Option<&BTreeMap<String, String>>,
+    pinned: &BTreeSet<String>,
+) -> ConvergenceStatus {
+    let outcome = reconcile_harnesses_pinned(maga, harnesses, env, pinned);
     if !outcome.conflicts.is_empty() {
         return ConvergenceStatus::Conflicted {
             conflicts: outcome.conflicts,
@@ -368,6 +378,18 @@ pub fn reconcile_harnesses_with_env(
     maga: &BTreeMap<String, McpServerConfig>,
     harnesses: &[(HarnessKind, BTreeMap<String, McpServerConfig>)],
     env: Option<&BTreeMap<String, String>>,
+) -> ReconcileOutcome {
+    reconcile_harnesses_pinned(maga, harnesses, env, &BTreeSet::new())
+}
+
+/// Like [`reconcile_harnesses_with_env`], but servers in `pinned` were edited in `mcp.toml` since
+/// maga last wrote it. Their canonical definition wins even when every harness agrees on a
+/// different one, so the edit is pushed instead of being replaced by the harnesses' state.
+pub fn reconcile_harnesses_pinned(
+    maga: &BTreeMap<String, McpServerConfig>,
+    harnesses: &[(HarnessKind, BTreeMap<String, McpServerConfig>)],
+    env: Option<&BTreeMap<String, String>>,
+    pinned: &BTreeSet<String>,
 ) -> ReconcileOutcome {
     let default_env;
     let env_ref = match env {
@@ -521,7 +543,7 @@ pub fn reconcile_harnesses_with_env(
                 let all_match_m = present
                     .iter()
                     .all(|(_, c)| c.matches_canonical_or_interpolated(m, env_ref));
-                if all_match_m {
+                if all_match_m || pinned.contains(name) {
                     continue;
                 }
 
@@ -1079,6 +1101,42 @@ mod tests {
             live_outcome.canonical["context7"].description.as_deref(),
             Some("Upstash Context7 documentation MCP")
         );
+    }
+
+    #[test]
+    fn pinned_server_edit_survives_when_every_harness_agrees_on_the_old_definition() {
+        let old = McpServerConfig::new_stdio("ssh-mcp", Vec::new());
+        let mut edited = old.clone();
+        edited
+            .env
+            .insert("SSH_AUTH_SOCK".to_string(), "pipe".to_string());
+
+        let maga = BTreeMap::from([("ssh".to_string(), edited.clone())]);
+        let harnesses = vec![
+            (
+                HarnessKind::Antigravity,
+                BTreeMap::from([("ssh".to_string(), old.clone())]),
+            ),
+            (
+                HarnessKind::Claude,
+                BTreeMap::from([("ssh".to_string(), old.clone())]),
+            ),
+        ];
+        let env = BTreeMap::new();
+
+        // Unpinned: unanimous harnesses are assumed newer, so the hand edit is replaced.
+        let unpinned = reconcile_harnesses_with_env(&maga, &harnesses, Some(&env));
+        assert_eq!(unpinned.canonical["ssh"], old);
+
+        // Pinned: the edit wins, nothing conflicts, and the harnesses show as needing a push.
+        let pinned = BTreeSet::from(["ssh".to_string()]);
+        let outcome = reconcile_harnesses_pinned(&maga, &harnesses, Some(&env), &pinned);
+        assert_eq!(outcome.canonical["ssh"], edited);
+        assert!(outcome.conflicts.is_empty());
+        assert!(matches!(
+            evaluate_convergence_pinned(&maga, &harnesses, Some(&env), &pinned),
+            ConvergenceStatus::Drift { .. }
+        ));
     }
 
     #[test]

@@ -8,7 +8,8 @@ use crate::domain::plugins::{
 use crate::domain::probe::{ProbeEvent, ServerProbeState, spawn_probe_worker};
 use crate::domain::reconcile::{
     ConflictResolution, McpConflict, ReconcileOutcome, harness_maps_match_with_env,
-    reconcile_harnesses_with_env, reconcile_live_reload_harnesses_with_env,
+    reconcile_harnesses_pinned, reconcile_harnesses_with_env,
+    reconcile_live_reload_harnesses_with_env,
 };
 use crate::domain::refs::{RefConflict, RepoInfo};
 use crate::domain::skills::{self, InstalledSkill, SearchHit, SkillScope};
@@ -783,8 +784,12 @@ impl App {
             StoragePaths::load_env_context,
         );
         let harnesses = loaded.enabled_harness_servers();
-        let mut outcome =
-            reconcile_harnesses_with_env(&loaded.mcp.mcps, &harnesses, Some(&env_ctx));
+        let mut outcome = reconcile_harnesses_pinned(
+            &loaded.mcp.mcps,
+            &harnesses,
+            Some(&env_ctx),
+            &loaded.pinned_servers,
+        );
         let mut initial_fx = vec![FxTrigger::Startup];
         let initial_mode = if !outcome.conflicts.is_empty() {
             initial_fx.push(FxTrigger::ConflictAlert);

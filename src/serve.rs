@@ -14,7 +14,7 @@ use crate::domain::model::{
 };
 use crate::domain::probe::{DEFAULT_PROBE_TIMEOUT, ServerProbeState, probe_server};
 use crate::domain::reconcile::{
-    ConflictKind, ConvergenceStatus, McpConflict, ReconcileOutcome, reconcile_harnesses_with_env,
+    ConflictKind, ConvergenceStatus, McpConflict, ReconcileOutcome, reconcile_harnesses_pinned,
 };
 use crate::domain::storage::{HeadlessSyncError, LoadedConfigs, StoragePaths};
 
@@ -242,10 +242,11 @@ fn read_only_error(tool: &str) -> String {
 /// D3: reconcile from disk on every call — concurrent TUI/CLI edits are always picked up.
 fn reconcile_from_disk(paths: &StoragePaths) -> Result<(LoadedConfigs, ReconcileOutcome), String> {
     let loaded = LoadedConfigs::load(paths)?;
-    let outcome = reconcile_harnesses_with_env(
+    let outcome = reconcile_harnesses_pinned(
         &loaded.mcp.mcps,
         &loaded.enabled_harness_servers(),
         Some(&paths.load_env_context()),
+        &loaded.pinned_servers,
     );
     Ok((loaded, outcome))
 }

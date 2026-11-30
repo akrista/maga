@@ -420,3 +420,37 @@ fn new_tools_over_the_real_binary_never_leak_secrets() {
     let (frame, _) = server.call_tool(12, "install_skill", json!({ "package": "o/r" }));
     assert_eq!(frame["result"]["isError"], true);
 }
+
+/// `probe_server` must hand the child the `.env.local` value, not the literal `${DB_PORT}` text.
+#[test]
+fn probe_resolves_env_references() {
+    let mut server = spawn_server(false);
+    let dir = server._home.path().join("config/maga");
+    std::fs::create_dir_all(&dir).expect("create maga config dir");
+    std::fs::write(dir.join(".env.local"), "DB_PORT=\"54329\"\n").expect("write .env.local");
+
+    #[cfg(windows)]
+    let (command, args) = ("cmd", r#"["/C", "echo PORT_SEEN=%DB_PORT% 1>&2 & exit 1"]"#);
+    #[cfg(not(windows))]
+    let (command, args) = ("sh", r#"["-c", "echo PORT_SEEN=$DB_PORT >&2; exit 1"]"#);
+    std::fs::write(
+        dir.join("mcp.toml"),
+        format!(
+            "[mcps.envprobe]\n\
+             enabled = true\n\
+             transport = \"stdio\"\n\
+             command = \"{command}\"\n\
+             args = {args}\n\
+             description = \"Env resolution probe\"\n\
+             [mcps.envprobe.env]\n\
+             DB_PORT = \"${{DB_PORT}}\"\n"
+        ),
+    )
+    .expect("write mcp.toml");
+
+    let (_, text) = server.call_tool(1, "probe_server", json!({ "name": "envprobe" }));
+    assert!(
+        text.contains("PORT_SEEN=54329"),
+        "child did not receive the resolved value: {text}"
+    );
+}

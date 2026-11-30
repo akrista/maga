@@ -339,10 +339,17 @@ fn probe_server_tool(args: &Value, paths: &StoragePaths) -> Result<Value, Dispat
             .map(|(name, cfg)| (name.clone(), cfg.clone()))
             .collect(),
     };
+    // Canonical configs keep `${VAR}` references; resolve them from `.env.local` like the TUI probe
+    // does, otherwise servers that read host/port/credentials from env fail with unexpanded text.
+    // Responses are still scrubbed of secret values by `scrub` before being sent.
+    let env = paths.load_env_context();
     // Blocking probes are fine here: the server handles one request at a time anyway.
     let results = targets
         .into_iter()
-        .map(|(name, cfg)| probe_result(&name, probe_server(&cfg, DEFAULT_PROBE_TIMEOUT)))
+        .map(|(name, cfg)| {
+            let resolved = cfg.interpolate(&env);
+            probe_result(&name, probe_server(&resolved, DEFAULT_PROBE_TIMEOUT))
+        })
         .collect::<Vec<_>>();
     Ok(json!({ "results": results }))
 }

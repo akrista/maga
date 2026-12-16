@@ -42,3 +42,15 @@ lto = true
 strip = true
 codegen-units = 1
 
+
+# Debug info is the bulk of target/; line tables keep backtraces readable.
+[profile.dev]
+debug = "line-tables-only"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"

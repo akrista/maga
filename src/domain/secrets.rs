@@ -10,7 +10,9 @@
 //! | Copilot CLI  | only `${VAR}` from the host environment -> literal value in its local config  |
 //! | Grok         | only `${VAR}` from the host environment -> literal value in its local config  |
 
-use crate::domain::model::{HarnessKind, McpServerConfig, interpolate_string};
+use crate::domain::model::{
+    HarnessKind, McpServerConfig, ToolsConfig, Transport, interpolate_string,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -22,6 +24,8 @@ pub enum SecretDelivery {
     FileRef,
     /// No documented secret mechanism: resolve the value into the harness config.
     Literal,
+    /// Opt-in (`secrets_via_exec`): the harness launches `maga exec <server>`; no secret on disk.
+    Exec,
 }
 
 pub fn delivery(kind: HarnessKind) -> SecretDelivery {
@@ -32,6 +36,34 @@ pub fn delivery(kind: HarnessKind) -> SecretDelivery {
             SecretDelivery::Literal
         }
     }
+}
+
+/// Delivery in effect for `kind`: `Exec` when the harness opted in, else its default mechanism.
+pub fn delivery_for(tools: &ToolsConfig, kind: HarnessKind) -> SecretDelivery {
+    if tools.get(kind).secrets_via_exec {
+        SecretDelivery::Exec
+    } else {
+        delivery(kind)
+    }
+}
+
+/// Exec delivery applies to stdio servers that reference variables; remote servers keep the
+/// harness default (the HTTP bridge is a later slice).
+pub fn uses_exec(server: &McpServerConfig) -> bool {
+    server.transport == Transport::Stdio && !server.referenced_env_vars().is_empty()
+}
+
+/// `<this maga binary> exec <name>`: JSON/TOML arrays carry the path, so spaces need no quoting.
+pub fn exec_stub(name: &str, maga_exe: &str) -> McpServerConfig {
+    McpServerConfig::new_stdio(maga_exe, vec!["exec".to_string(), name.to_string()])
+}
+
+/// Any `<binary> exec <name>` entry: the binary path may legitimately differ between builds.
+pub fn is_exec_stub(server: &McpServerConfig, name: &str) -> bool {
+    server.transport == Transport::Stdio
+        && server.command.is_some()
+        && server.args == ["exec", name]
+        && server.env.is_empty()
 }
 
 /// One-line description of how secrets reach `kind` (shown in the harness view).
@@ -77,6 +109,8 @@ pub fn deliver(
                 .collect(),
             literal: false,
         },
+        // Exec stubs are built by the caller (it knows the server name); defaults otherwise.
+        SecretDelivery::Exec => unreachable!("delivery() never returns Exec"),
         SecretDelivery::Literal => Delivered {
             server: server.interpolate(env),
             values: BTreeMap::new(),

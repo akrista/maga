@@ -210,6 +210,15 @@ impl McpServerConfig {
 
     /// Names of all `${VAR}` / `$VAR` placeholders (without `:-default`) used by this server.
     pub fn referenced_env_vars(&self) -> BTreeSet<String> {
+        self.collect_placeholders(false)
+    }
+
+    /// Like [`Self::referenced_env_vars`] but also names that carry a `${VAR:-default}`.
+    pub fn referenced_env_vars_with_defaults(&self) -> BTreeSet<String> {
+        self.collect_placeholders(true)
+    }
+
+    fn collect_placeholders(&self, include_defaults: bool) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         let fields = self
             .command
@@ -219,7 +228,7 @@ impl McpServerConfig {
             .chain(&self.url)
             .chain(self.headers.values());
         for field in fields {
-            extract_plain_placeholders(field, &mut names);
+            extract_placeholders(field, include_defaults, &mut names);
         }
         names
     }
@@ -747,6 +756,15 @@ pub fn interpolate_string(input: &str, env: &BTreeMap<String, String>) -> String
 /// Extracts variable names referenced by `${VAR}` or `$VAR` placeholders (no
 /// `${VAR:-fallback}` defaults, which resolve via the fallback and never go missing).
 fn extract_plain_placeholders(input: &str, out: &mut BTreeSet<String>) {
+    extract_placeholders(input, false, out);
+}
+
+/// Like [`extract_plain_placeholders`], optionally also collecting `${VAR:-default}` names.
+pub(crate) fn extract_placeholders(
+    input: &str,
+    include_defaults: bool,
+    out: &mut BTreeSet<String>,
+) {
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut i = 0;
@@ -759,11 +777,12 @@ fn extract_plain_placeholders(input: &str, out: &mut BTreeSet<String>) {
             if let Some(close_rel) = chars[i + 2..].iter().position(|&c| c == '}') {
                 let close_idx = i + 2 + close_rel;
                 let expr: String = chars[i + 2..close_idx].iter().collect();
-                if !expr.contains(":-") {
-                    let var = expr.trim();
-                    if !var.is_empty() {
-                        out.insert(var.to_string());
-                    }
+                let (var, has_default) = match expr.split_once(":-") {
+                    Some((var, _)) => (var.trim(), true),
+                    None => (expr.trim(), false),
+                };
+                if !var.is_empty() && (include_defaults || !has_default) {
+                    out.insert(var.to_string());
                 }
                 i = close_idx + 1;
                 continue;
@@ -951,6 +970,9 @@ pub struct ToolHarnessConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
+    /// Opt-in: write `maga exec <server>` instead of secrets for servers that reference them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_via_exec: bool,
 }
 
 impl Default for ToolHarnessConfig {
@@ -958,6 +980,7 @@ impl Default for ToolHarnessConfig {
         Self {
             enabled: true,
             config_path: None,
+            secrets_via_exec: false,
         }
     }
 }
@@ -966,6 +989,7 @@ fn default_agy_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_AGY_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -973,6 +997,7 @@ fn default_claude_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_CLAUDE_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -980,6 +1005,7 @@ fn default_copilot_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_COPILOT_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -987,6 +1013,7 @@ fn default_grok_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_GROK_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -994,6 +1021,7 @@ fn default_opencode_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_OPENCODE_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 

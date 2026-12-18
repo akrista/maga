@@ -1,0 +1,22 @@
+[mcp_servers.api]
+enabled = true
+url = "https://api.example.com/mcp"
+
+[mcp_servers.api.headers]
+Authorization = "Bearer fake-secret-for-tests"
+
+[mcp_servers.db]
+args = [
+    "--dsn",
+    "sql://sa:fake-secret-for-tests@host/app",
+]
+command = "db-mcp"
+enabled = true
+
+[mcp_servers.db.env]
+DB_PASS = "fake-secret-for-tests"
+
+[mcp_servers.plain]
+args = ["--flag"]
+command = "plain-mcp"
+enabled = true

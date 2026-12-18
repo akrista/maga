@@ -300,21 +300,30 @@ fn list_servers(paths: &StoragePaths) -> Result<Value, DispatchError> {
 
 fn check_drift(paths: &StoragePaths) -> Result<Value, DispatchError> {
     let loaded = LoadedConfigs::load(paths).map_err(DispatchError::Tool)?;
-    match loaded.check_headless(paths) {
-        ConvergenceStatus::Converged => Ok(json!({ "status": "converged" })),
+    let result = match loaded.check_headless(paths) {
+        ConvergenceStatus::Converged => json!({ "status": "converged" }),
         ConvergenceStatus::Drift {
             drift_harnesses,
             imported_count,
-        } => Ok(json!({
+        } => json!({
             "status": "drift",
             "drift_harnesses": drift_harnesses.iter().map(|h| h.display_name()).collect::<Vec<_>>(),
             "imported_count": imported_count,
-        })),
-        ConvergenceStatus::Conflicted { conflicts } => Ok(json!({
+        }),
+        ConvergenceStatus::Conflicted { conflicts } => json!({
             "status": "conflicted",
             "conflicts": summarize_conflicts(&conflicts),
-        })),
+        }),
+    };
+    Ok(with_warnings(result, loaded.exec_mode_report(paths)))
+}
+
+/// Adds exec-mode `warnings` (names only, never values) when there are any.
+fn with_warnings(mut value: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        value["warnings"] = json!(warnings);
     }
+    value
 }
 
 fn probe_server_tool(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
@@ -437,20 +446,26 @@ fn sync(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
     let mut loaded = LoadedConfigs::load(paths).map_err(DispatchError::Tool)?;
     match loaded.sync_headless(paths, force) {
-        Ok(true) => Ok(json!({
-            "ok": true,
-            "synced": true,
-            "forced": force,
-            "message": "Canonical registry synchronized to all enabled harnesses.",
-            "notes": next_session_notes(&loaded.config),
-        })),
-        Ok(false) => Ok(json!({
-            "ok": true,
-            "synced": false,
-            "forced": force,
-            "message": "All enabled harnesses are already converged (nothing to sync).",
-            "notes": next_session_notes(&loaded.config),
-        })),
+        Ok(true) => Ok(with_warnings(
+            json!({
+                "ok": true,
+                "synced": true,
+                "forced": force,
+                "message": "Canonical registry synchronized to all enabled harnesses.",
+                "notes": next_session_notes(&loaded.config),
+            }),
+            loaded.exec_mode_report(paths),
+        )),
+        Ok(false) => Ok(with_warnings(
+            json!({
+                "ok": true,
+                "synced": false,
+                "forced": force,
+                "message": "All enabled harnesses are already converged (nothing to sync).",
+                "notes": next_session_notes(&loaded.config),
+            }),
+            loaded.exec_mode_report(paths),
+        )),
         Err(HeadlessSyncError::Conflicted(conflicts)) => Err(DispatchError::Tool(format!(
             "Sync aborted: {} conflict(s) detected across harnesses ({}). Re-run with \
              force=true to push canonical mcp.toml authoritatively, or resolve in the maga TUI. \

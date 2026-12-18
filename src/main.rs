@@ -107,6 +107,11 @@ enum Command {
     CheckUpdate,
     /// Print the installed maga version (same as `--version`).
     Version,
+    /// Launch an MCP server from the registry with its secrets resolved (stdio passthrough).
+    Exec {
+        /// Server name as listed in mcp.toml.
+        server: String,
+    },
 }
 
 /// RAII guard that ensures raw mode and alternate screen are always restored on exit or panic.
@@ -138,7 +143,9 @@ fn install_panic_hook() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
+    let mut exec_server = None;
     match cli.command.take() {
+        Some(Command::Exec { server }) => exec_server = Some(server),
         Some(Command::Update) => cli.update = true,
         Some(Command::CheckUpdate) => cli.check_update = true,
         Some(Command::Version) => {
@@ -240,6 +247,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(opencode) = cli.opencode_config {
         paths.opencode_json = opencode;
         paths.opencode_overridden = true;
+    }
+
+    // `maga exec`: stdout belongs to the launched server, so errors go to stderr only.
+    if let Some(server) = exec_server {
+        let Err(e) = crate::domain::exec::run(&paths, &server);
+        eprintln!("maga exec: {e}");
+        std::process::exit(3);
     }
 
     // MCP serve mode: stdout carries JSON-RPC frames only, so this must come before any print branch.

@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod claude;
 pub mod copilot;
+pub mod exec;
 pub mod grok;
 pub mod guidelines;
 pub mod model;

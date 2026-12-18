@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "api": {
+      "type": "http",
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MAGA_TEST_DB_PASS}"
+      }
+    },
+    "db": {
+      "type": "stdio",
+      "command": "db-mcp",
+      "args": [
+        "--dsn",
+        "sql://sa:${MAGA_TEST_DB_PASS}@host/app"
+      ],
+      "env": {
+        "DB_PASS": "${MAGA_TEST_DB_PASS}"
+      }
+    },
+    "plain": {
+      "type": "stdio",
+      "command": "plain-mcp",
+      "args": [
+        "--flag"
+      ]
+    }
+  },
+  "disabledMcpServers": [],
+  "enabledMcpServers": [
+    "api",
+    "db",
+    "plain"
+  ]
+}

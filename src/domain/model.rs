@@ -970,6 +970,9 @@ pub struct ToolHarnessConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
+    /// Opt-in: write `maga exec <server>` instead of secrets for servers that reference them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secrets_via_exec: bool,
 }
 
 impl Default for ToolHarnessConfig {
@@ -977,6 +980,7 @@ impl Default for ToolHarnessConfig {
         Self {
             enabled: true,
             config_path: None,
+            secrets_via_exec: false,
         }
     }
 }
@@ -985,6 +989,7 @@ fn default_agy_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_AGY_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -992,6 +997,7 @@ fn default_claude_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_CLAUDE_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -999,6 +1005,7 @@ fn default_copilot_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_COPILOT_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -1006,6 +1013,7 @@ fn default_grok_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_GROK_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 
@@ -1013,6 +1021,7 @@ fn default_opencode_tool_config() -> ToolHarnessConfig {
     ToolHarnessConfig {
         enabled: true,
         config_path: Some(DEFAULT_OPENCODE_CONFIG_PATH.to_string()),
+        secrets_via_exec: false,
     }
 }
 

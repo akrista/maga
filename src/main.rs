@@ -360,6 +360,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "\x1b[1;32m✓\x1b[0m All enabled harnesses are converged with canonical registry."
                 );
+                print_exec_warnings(&loaded, &paths);
                 std::process::exit(0);
             }
             crate::domain::reconcile::ConvergenceStatus::Drift {
@@ -374,6 +375,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for h in drift_harnesses {
                     println!("    - {}", h.display_name());
                 }
+                print_exec_warnings(&loaded, &paths);
                 std::process::exit(1);
             }
             crate::domain::reconcile::ConvergenceStatus::Conflicted { conflicts } => {
@@ -397,12 +399,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "\x1b[1;32m✓\x1b[0m Successfully synchronized canonical registry to all enabled harnesses{force_msg}."
                 );
+                print_exec_warnings(&loaded, &paths);
                 std::process::exit(0);
             }
             Ok(false) => {
                 println!(
                     "\x1b[1;32m✓\x1b[0m All enabled harnesses are already converged (nothing to sync)."
                 );
+                print_exec_warnings(&loaded, &paths);
                 std::process::exit(0);
             }
             Err(crate::domain::storage::HeadlessSyncError::Conflicted(conflicts)) => {
@@ -518,4 +522,11 @@ fn local_sibling(path: &std::path::Path) -> PathBuf {
         .unwrap_or("settings");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("toml");
     path.with_file_name(format!("{stem}.local.{ext}"))
+}
+
+/// Exec-mode warnings (secret names only, never values) after a headless check or sync.
+fn print_exec_warnings(loaded: &LoadedConfigs, paths: &StoragePaths) {
+    for warning in loaded.exec_mode_report(paths) {
+        println!("\x1b[1;33m!\x1b[0m {warning}");
+    }
 }

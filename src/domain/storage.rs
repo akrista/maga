@@ -5,10 +5,13 @@ use crate::domain::grok::GrokDocument;
 use crate::domain::model::{
     DEFAULT_AGY_CONFIG_PATH, DEFAULT_CLAUDE_CONFIG_PATH, DEFAULT_COPILOT_CONFIG_PATH,
     DEFAULT_GROK_CONFIG_PATH, DEFAULT_OPENCODE_CONFIG_PATH, HarnessKind, MagaConfig, McpRegistry,
-    McpServerConfig, ProfilesConfig,
+    McpServerConfig, ProfilesConfig, Transport,
 };
 use crate::domain::opencode::OpenCodeDocument;
 use crate::domain::plugins::{HarnessPlugin, PluginsLedger, discover_all_harness_plugins};
+use crate::domain::secrets::{
+    Delivered, SecretDelivery, delivery_for, exec_stub, is_exec_stub, uses_exec,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -543,8 +546,110 @@ impl LoadedConfigs {
         HarnessKind::ALL
             .into_iter()
             .filter(|k| self.config.tools.is_enabled(*k))
-            .map(|k| (k, self.harness_servers(k).clone()))
+            .map(|k| {
+                // A `maga exec <name>` entry stands for the canonical server it launches.
+                let mut servers = self.harness_servers(k).clone();
+                for (name, server) in &mut servers {
+                    if let Some(canon) = self.mcp.mcps.get(name)
+                        && canon.transport == Transport::Stdio
+                        && is_exec_stub(server, name)
+                    {
+                        *server = McpServerConfig {
+                            enabled: server.enabled,
+                            description: server.description.clone(),
+                            harnesses: server.harnesses.clone(),
+                            project_policy: server.project_policy,
+                            ..canon.clone()
+                        };
+                    }
+                }
+                (k, servers)
+            })
             .collect()
+    }
+
+    /// Enabled harnesses whose entries disagree with their exec opt-in: a secret-referencing
+    /// stdio server that is not a `maga exec` stub while opted in, or a stub while opted out.
+    pub fn exec_unconverged_harnesses(&self) -> Vec<HarnessKind> {
+        HarnessKind::ALL
+            .into_iter()
+            .filter(|k| self.config.tools.is_enabled(*k))
+            .filter(|k| {
+                let opted_in = self.config.tools.get(*k).secrets_via_exec;
+                self.harness_servers(*k).iter().any(|(name, server)| {
+                    self.mcp.mcps.get(name).is_some_and(|canon| {
+                        is_exec_stub(server, name) != (opted_in && uses_exec(canon))
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Warnings for harnesses in exec mode, by server and variable name only (never values):
+    /// secrets still in plaintext on disk, and remote servers the exec mode cannot cover yet.
+    pub fn exec_mode_report(&self, paths: &StoragePaths) -> Vec<String> {
+        let mut report = Vec::new();
+        for kind in HarnessKind::ALL {
+            if !self.config.tools.is_enabled(kind) || !self.config.tools.get(kind).secrets_via_exec
+            {
+                continue;
+            }
+            let file = paths.effective_harness_path(kind, &self.config);
+            let mut plaintext: Vec<String> = Vec::new();
+            let mut exec_vars = BTreeSet::new();
+            for (name, canon) in &self.mcp.mcps {
+                if uses_exec(canon) {
+                    exec_vars.extend(canon.referenced_env_vars());
+                    if self
+                        .harness_servers(kind)
+                        .get(name)
+                        .is_some_and(|s| !is_exec_stub(s, name))
+                    {
+                        plaintext.push(name.clone());
+                    }
+                } else if canon.transport == Transport::Http
+                    && !canon.referenced_env_vars().is_empty()
+                    && canon.enabled_for_harness(kind)
+                {
+                    report.push(format!(
+                        "remote server `{name}` keeps its secret headers in {} \
+                         (exec mode does not cover HTTP servers yet)",
+                        file.display()
+                    ));
+                }
+            }
+            if !plaintext.is_empty() {
+                report.push(format!(
+                    "plaintext secrets remain in {}: {} entries ({})",
+                    file.display(),
+                    plaintext.len(),
+                    plaintext.join(", ")
+                ));
+            }
+            if kind == HarnessKind::Claude {
+                let settings = paths.effective_claude_settings_path(&self.config);
+                let stale: Vec<String> = fs::read_to_string(&settings)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|json| json.get("env").and_then(|e| e.as_object().cloned()))
+                    .map(|env| {
+                        env.keys()
+                            .filter(|k| exec_vars.contains(*k))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !stale.is_empty() {
+                    report.push(format!(
+                        "plaintext secrets remain in {}: {} entries ({})",
+                        settings.display(),
+                        stale.len(),
+                        stale.join(", ")
+                    ));
+                }
+            }
+        }
+        report
     }
 
     pub fn load(paths: &StoragePaths) -> Result<Self, String> {
@@ -839,6 +944,18 @@ impl LoadedConfigs {
             .or(self.profiles.active.as_deref());
 
         let secrets_dir = paths.secrets_dir();
+        // Absolute path of the running binary: GUI/IDE launches may not inherit the shell PATH.
+        let maga_exe = if HarnessKind::ALL
+            .into_iter()
+            .any(|k| delivery_for(&self.config.tools, k) == SecretDelivery::Exec)
+        {
+            std::env::current_exe()
+                .map_err(|e| format!("Cannot resolve the maga binary for exec delivery: {e}"))?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
         let mut secret_literals: BTreeMap<HarnessKind, Vec<String>> = BTreeMap::new();
         // Returns the servers for one harness, the secret values its delivery mechanism must
         // persist, and the servers whose secrets end up literally in the harness config.
@@ -849,6 +966,7 @@ impl LoadedConfigs {
         ) {
             let mut values = BTreeMap::new();
             let mut literal_servers = Vec::new();
+            let delivery = delivery_for(&self.config.tools, harness);
             let servers = canonical
                 .iter()
                 .map(|(k, v)| {
@@ -864,8 +982,15 @@ impl LoadedConfigs {
                             missing.join(", ")
                         );
                     }
-                    let delivered =
-                        crate::domain::secrets::deliver(&base, harness, env_ref, &secrets_dir);
+                    let delivered = if delivery == SecretDelivery::Exec && uses_exec(&base) {
+                        Delivered {
+                            server: exec_stub(k, &maga_exe),
+                            values: BTreeMap::new(),
+                            literal: false,
+                        }
+                    } else {
+                        crate::domain::secrets::deliver(&base, harness, env_ref, &secrets_dir)
+                    };
                     let usable = profile_active && harness_enabled && missing.is_empty();
                     let mut exported = delivered.server;
                     exported.enabled = usable;
@@ -965,11 +1090,12 @@ impl LoadedConfigs {
             Some(&env_context),
             &self.pinned_servers,
         );
+        let exec_drift = self.exec_unconverged_harnesses();
         if let crate::domain::reconcile::ConvergenceStatus::Converged = status
-            && any_missing_file
+            && (any_missing_file || !exec_drift.is_empty())
         {
             status = crate::domain::reconcile::ConvergenceStatus::Drift {
-                drift_harnesses: Vec::new(),
+                drift_harnesses: exec_drift,
                 imported_count: 0,
             };
         }
@@ -1018,6 +1144,7 @@ impl LoadedConfigs {
                 .values()
                 .any(McpServerConfig::has_literal_secrets)
             && !self.harness_has_resolved_secrets(&outcome.canonical, &env_context)
+            && self.exec_unconverged_harnesses().is_empty()
             && enabled_servers.iter().all(|(k, map)| {
                 crate::domain::reconcile::harness_maps_match_with_env(
                     &crate::domain::reconcile::follow_overrides(*k, map, &outcome.canonical),
@@ -1963,6 +2090,329 @@ url = "https://mcp.docs.astro.build/mcp"
         assert!(
             !dir.path().join("settings.json.bak").exists(),
             "unchanged file is not rewritten"
+        );
+    }
+
+    const FAKE_SECRET: &str = "fake-secret-for-tests";
+
+    /// Registry with a secret-bearing stdio server, a remote server with a secret header and a
+    /// plain server; the fake secret lives in `.env.local` only.
+    fn secret_fixture(dir: &Path) -> (StoragePaths, LoadedConfigs) {
+        let paths = StoragePaths::in_dir(dir);
+        fs::write(
+            dir.join(".env.local"),
+            format!("MAGA_TEST_DB_PASS=\"{FAKE_SECRET}\"\n"),
+        )
+        .unwrap();
+        let mut loaded = LoadedConfigs::default();
+        let mut db = McpServerConfig::new_stdio(
+            "db-mcp",
+            vec![
+                "--dsn".into(),
+                "sql://sa:${MAGA_TEST_DB_PASS}@host/app".into(),
+            ],
+        );
+        db.env
+            .insert("DB_PASS".into(), "${MAGA_TEST_DB_PASS}".into());
+        let mut api = McpServerConfig::new_http("https://api.example.com/mcp");
+        api.headers
+            .insert("Authorization".into(), "Bearer ${MAGA_TEST_DB_PASS}".into());
+        loaded.mcp.mcps.insert("db".into(), db);
+        loaded.mcp.mcps.insert("api".into(), api);
+        loaded.mcp.mcps.insert(
+            "plain".into(),
+            McpServerConfig::new_stdio("plain-mcp", vec!["--flag".into()]),
+        );
+        (paths, loaded)
+    }
+
+    /// Harness files with the temp dir replaced by `<DIR>` and LF endings, for golden compares.
+    fn harness_files_normalized(paths: &StoragePaths, dir: &Path) -> Vec<(&'static str, String)> {
+        let shown = dir.display().to_string();
+        let mut needles = vec![shown.replace('\\', "\\\\"), shown.replace('\\', "/"), shown];
+        if let Some(rel) =
+            std::env::home_dir().and_then(|h| dir.strip_prefix(h).ok().map(PathBuf::from))
+        {
+            needles.insert(
+                0,
+                format!("~/{}", rel.display().to_string().replace('\\', "/")),
+            );
+        }
+        [
+            ("agy", &paths.agy_json),
+            ("claude", &paths.claude_json),
+            ("copilot", &paths.copilot_json),
+            ("grok", &paths.grok_toml),
+            ("opencode", &paths.opencode_json),
+        ]
+        .into_iter()
+        .map(|(name, file)| {
+            let mut text = fs::read_to_string(file).unwrap().replace("\r\n", "\n");
+            for needle in &needles {
+                text = text.replace(needle.as_str(), "<DIR>");
+            }
+            (name, text)
+        })
+        .collect()
+    }
+
+    /// Default delivery must stay byte-identical. Regenerate with `MAGA_UPDATE_GOLDEN=1`.
+    #[test]
+    fn default_delivery_output_matches_golden_files() {
+        let dir = tempdir().expect("create tempdir");
+        let (paths, mut loaded) = secret_fixture(dir.path());
+        let canonical = loaded.mcp.mcps.clone();
+        loaded
+            .save_all_with_options(&paths, &canonical, false, None)
+            .expect("save_all");
+        for (name, text) in harness_files_normalized(&paths, dir.path()) {
+            let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/domain/testdata")
+                .join(format!("golden_default_{name}.txt"));
+            if std::env::var_os("MAGA_UPDATE_GOLDEN").is_some() {
+                fs::create_dir_all(golden.parent().unwrap()).unwrap();
+                fs::write(&golden, &text).unwrap();
+            }
+            let expected = fs::read_to_string(&golden).unwrap().replace("\r\n", "\n");
+            assert_eq!(text, expected, "{name} drifted from {}", golden.display());
+        }
+    }
+
+    fn opt_in_to_exec(loaded: &mut LoadedConfigs) {
+        for kind in HarnessKind::ALL {
+            loaded.config.tools.get_mut(kind).secrets_via_exec = true;
+        }
+    }
+
+    fn running_maga() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Every file under `dir` (harness configs, settings, secret files), as text.
+    fn all_files_text(dir: &Path) -> String {
+        let mut out = String::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.file_name().is_some_and(|n| n != ".env.local") {
+                out.push_str(&fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn exec_opt_in_is_off_by_default_and_not_serialized_unless_set() {
+        let default = MagaConfig::default();
+        assert!(
+            HarnessKind::ALL
+                .into_iter()
+                .all(|k| !default.tools.get(k).secrets_via_exec)
+        );
+        assert!(
+            !default
+                .to_toml_string()
+                .unwrap()
+                .contains("secrets_via_exec")
+        );
+        let parsed =
+            MagaConfig::from_toml_str("[tools.grok]\nenabled = true\nsecrets_via_exec = true\n")
+                .unwrap();
+        assert!(parsed.tools.get(HarnessKind::Grok).secrets_via_exec);
+        assert!(!parsed.tools.get(HarnessKind::Claude).secrets_via_exec);
+    }
+
+    #[test]
+    fn exec_delivery_writes_stubs_without_any_secret_in_all_five_harnesses() {
+        let dir = tempdir().expect("create tempdir");
+        let (paths, mut loaded) = secret_fixture(dir.path());
+        loaded.mcp.mcps.remove("api");
+        opt_in_to_exec(&mut loaded);
+        let canonical = loaded.mcp.mcps.clone();
+        loaded
+            .save_all_with_options(&paths, &canonical, false, None)
+            .expect("save_all");
+
+        // (a) the fake secret is nowhere except the private .env.local; no secrets dir or
+        // Claude settings.json env is written either.
+        assert!(!all_files_text(dir.path()).contains(FAKE_SECRET));
+        assert!(!dir.path().join("secrets").exists());
+        assert!(!dir.path().join(".claude").join("settings.json").exists());
+
+        // (b) command is the absolute running binary, args are `exec <name>`.
+        let exe = running_maga();
+        for (name, doc) in [
+            ("agy", &paths.agy_json),
+            ("claude", &paths.claude_json),
+            ("copilot", &paths.copilot_json),
+        ] {
+            let json: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(doc).unwrap()).unwrap();
+            let db = &json["mcpServers"]["db"];
+            assert_eq!(db["command"], exe.as_str(), "{name}");
+            assert_eq!(db["args"], serde_json::json!(["exec", "db"]), "{name}");
+            assert!(db.get("env").is_none(), "{name}");
+            assert_eq!(
+                json["mcpServers"]["plain"]["command"], "plain-mcp",
+                "{name}"
+            );
+        }
+        let claude: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.claude_json).unwrap()).unwrap();
+        assert_eq!(claude["mcpServers"]["db"]["type"], "stdio");
+        let opencode: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.opencode_json).unwrap()).unwrap();
+        assert_eq!(
+            opencode["mcp"]["db"]["command"],
+            serde_json::json!([exe, "exec", "db"])
+        );
+        assert!(opencode["mcp"]["db"].get("environment").is_none());
+        let grok: toml::Table = fs::read_to_string(&paths.grok_toml)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let db = &grok["mcp_servers"]["db"];
+        assert_eq!(db["command"].as_str(), Some(exe.as_str()));
+        assert_eq!(db["args"].as_array().unwrap().len(), 2);
+        assert!(db.get("env").is_none());
+
+        // (d) idempotent: a fresh load is converged and a second sync writes nothing.
+        let mut reloaded = LoadedConfigs::load(&paths).expect("reload");
+        reloaded.config.tools = loaded.config.tools.clone();
+        assert_eq!(
+            reloaded.check_headless(&paths),
+            crate::domain::reconcile::ConvergenceStatus::Converged
+        );
+        assert!(!reloaded.sync_headless(&paths, false).expect("sync"));
+        assert!(reloaded.exec_mode_report(&paths).is_empty());
+    }
+
+    #[test]
+    fn exec_stub_paths_with_spaces_round_trip_through_every_adapter() {
+        let exe = "C:\\Program Files\\maga tool\\maga.exe";
+        let servers: BTreeMap<_, _> = [(
+            "db".to_string(),
+            crate::domain::secrets::exec_stub("db", exe),
+        )]
+        .into();
+        let texts = [
+            AgyDocument::default().to_json_string(&servers).unwrap(),
+            ClaudeDocument::default().to_json_string(&servers).unwrap(),
+            CopilotDocument::default().to_json_string(&servers).unwrap(),
+            OpenCodeDocument::default()
+                .to_json_string(&servers)
+                .unwrap(),
+        ];
+        let parsed = [
+            AgyDocument::parse_json_str(&texts[0]).unwrap().servers,
+            ClaudeDocument::parse_json_str(&texts[1]).unwrap().servers,
+            CopilotDocument::parse_json_str(&texts[2]).unwrap().servers,
+            OpenCodeDocument::parse_json_str(&texts[3]).unwrap().servers,
+            GrokDocument::parse_toml_str(
+                &GrokDocument::default().to_toml_string(&servers).unwrap(),
+            )
+            .unwrap()
+            .servers,
+        ];
+        for map in parsed {
+            assert_eq!(map["db"].command.as_deref(), Some(exe));
+            assert_eq!(map["db"].args, ["exec", "db"]);
+        }
+    }
+
+    #[test]
+    fn exec_mode_keeps_http_servers_as_today_and_warns() {
+        let dir = tempdir().expect("create tempdir");
+        let (paths, mut loaded) = secret_fixture(dir.path());
+        opt_in_to_exec(&mut loaded);
+        let canonical = loaded.mcp.mcps.clone();
+        loaded
+            .save_all_with_options(&paths, &canonical, false, None)
+            .expect("save_all");
+
+        // Remote server: Claude keeps `${VAR}` + value in settings env, Grok its literal.
+        let claude = fs::read_to_string(&paths.claude_json).unwrap();
+        assert!(claude.contains("Bearer ${MAGA_TEST_DB_PASS}"));
+        let settings =
+            fs::read_to_string(dir.path().join(".claude").join("settings.json")).unwrap();
+        assert!(settings.contains("MAGA_TEST_DB_PASS"));
+        assert!(
+            fs::read_to_string(&paths.grok_toml)
+                .unwrap()
+                .contains(FAKE_SECRET)
+        );
+
+        let report = loaded.exec_mode_report(&paths);
+        assert_eq!(
+            report
+                .iter()
+                .filter(|w| w.contains("remote server `api`"))
+                .count(),
+            5
+        );
+        // The report never carries a value.
+        assert!(report.iter().all(|w| !w.contains(FAKE_SECRET)));
+    }
+
+    #[test]
+    fn switching_to_exec_reports_leftover_plaintext_and_never_deletes_it() {
+        let dir = tempdir().expect("create tempdir");
+        let (paths, mut loaded) = secret_fixture(dir.path());
+        loaded.mcp.mcps.remove("api");
+        let canonical = loaded.mcp.mcps.clone();
+        loaded
+            .save_all_with_options(&paths, &canonical, false, None)
+            .expect("default save");
+        let settings_path = dir.path().join(".claude").join("settings.json");
+        let settings_before = fs::read_to_string(&settings_path).unwrap();
+        assert!(settings_before.contains(FAKE_SECRET));
+
+        // Opting in makes the harnesses drift (they still hold plaintext), so sync rewrites.
+        let mut reloaded = LoadedConfigs::load(&paths).expect("reload");
+        opt_in_to_exec(&mut reloaded);
+        assert!(matches!(
+            reloaded.check_headless(&paths),
+            crate::domain::reconcile::ConvergenceStatus::Drift { .. }
+        ));
+        let before = reloaded.exec_mode_report(&paths);
+        assert!(
+            before
+                .iter()
+                .any(|w| w.contains("plaintext secrets remain in")
+                    && w.contains("1 entries (db)")
+                    && w.contains("mcp_config.json"))
+        );
+        assert!(reloaded.sync_headless(&paths, false).expect("sync"));
+
+        // Harness files are clean; Claude's env block is reported, not removed.
+        let after = reloaded.exec_mode_report(&paths);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert!(
+            after[0].contains("settings.json")
+                && after[0].contains("1 entries (MAGA_TEST_DB_PASS)")
+        );
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), settings_before);
+        assert!(after.iter().all(|w| !w.contains(FAKE_SECRET)));
+        assert!(
+            !fs::read_to_string(&paths.grok_toml)
+                .unwrap()
+                .contains(FAKE_SECRET)
+        );
+        assert!(!reloaded.sync_headless(&paths, false).expect("second sync"));
+
+        // Opting out again restores the default delivery.
+        for kind in HarnessKind::ALL {
+            reloaded.config.tools.get_mut(kind).secrets_via_exec = false;
+        }
+        assert!(reloaded.sync_headless(&paths, false).expect("revert sync"));
+        assert!(
+            fs::read_to_string(&paths.grok_toml)
+                .unwrap()
+                .contains(FAKE_SECRET)
         );
     }
 }

@@ -201,13 +201,14 @@ fn list_harnesses(paths: &StoragePaths) -> Result<Value, DispatchError> {
             let literal_servers: Vec<&str> = active
                 .iter()
                 .filter(|(_, cfg)| {
-                    crate::domain::secrets::deliver(
-                        &cfg.for_harness_export(cfg!(windows)),
-                        kind,
-                        &env,
-                        &secrets_dir,
-                    )
-                    .literal
+                    !(tool.secrets_via_exec && crate::domain::secrets::uses_exec(cfg))
+                        && crate::domain::secrets::deliver(
+                            &cfg.for_harness_export(cfg!(windows)),
+                            kind,
+                            &env,
+                            &secrets_dir,
+                        )
+                        .literal
                 })
                 .map(|(name, _)| name.as_str())
                 .collect();
@@ -215,7 +216,8 @@ fn list_harnesses(paths: &StoragePaths) -> Result<Value, DispatchError> {
                 loaded.harness_plugins.get(&kind).map_or((0, 0), |p| {
                     (p.len(), p.iter().filter(|x| x.enabled).count())
                 });
-            let delivery = match crate::domain::secrets::delivery(kind) {
+            let delivery = match crate::domain::secrets::delivery_for(&loaded.config.tools, kind) {
+                crate::domain::secrets::SecretDelivery::Exec => "maga_exec",
                 crate::domain::secrets::SecretDelivery::SettingsEnv => "settings_env",
                 crate::domain::secrets::SecretDelivery::FileRef => "file_reference",
                 crate::domain::secrets::SecretDelivery::Literal => "literal_in_local_config",

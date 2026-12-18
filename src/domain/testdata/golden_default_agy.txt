@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "api": {
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer fake-secret-for-tests"
+      }
+    },
+    "db": {
+      "command": "db-mcp",
+      "args": [
+        "--dsn",
+        "sql://sa:fake-secret-for-tests@host/app"
+      ],
+      "env": {
+        "DB_PASS": "fake-secret-for-tests"
+      }
+    },
+    "plain": {
+      "command": "plain-mcp",
+      "args": [
+        "--flag"
+      ]
+    }
+  }
+}

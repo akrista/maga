@@ -134,6 +134,9 @@ Launches a stdio server from `mcp.toml` with `${VAR}` placeholders resolved at l
 | 126 | Program found but cannot be executed, or an argument cannot be passed safely to a `.cmd`/`.bat` script |
 | other | Exit code of the server itself (these three values can also come from a server) |
 
+**Opt-in exec mode.** Set `secrets_via_exec = true` under `[tools.<harness>]` in `settings.toml` and every stdio server that references `${VAR}`s is written as `<absolute path of this maga binary> exec <server>` with no env or secret-bearing args; `maga exec` resolves the values at launch. Remote (HTTP) servers keep the delivery above and are listed as warnings. `maga` never removes existing `settings.json` `env` entries or literals: `--check`, `--sync` and the `check_drift`/`sync` tools report `plaintext secrets remain in <file>: N entries (names)` instead.
+
+
 ## Quick Start
 
 ### Install & Run

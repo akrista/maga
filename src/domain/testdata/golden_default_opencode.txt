@@ -1,0 +1,29 @@
+{
+  "mcp": {
+    "api": {
+      "type": "remote",
+      "url": "https://api.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer {file:<DIR>/secrets/MAGA_TEST_DB_PASS}"
+      }
+    },
+    "db": {
+      "type": "local",
+      "command": [
+        "db-mcp",
+        "--dsn",
+        "sql://sa:fake-secret-for-tests@host/app"
+      ],
+      "environment": {
+        "DB_PASS": "{file:<DIR>/secrets/MAGA_TEST_DB_PASS}"
+      }
+    },
+    "plain": {
+      "type": "local",
+      "command": [
+        "plain-mcp",
+        "--flag"
+      ]
+    }
+  }
+}

@@ -123,6 +123,16 @@ A thin wrapper over the [`skills`](https://skills.sh) CLI (`bunx skills`, fallin
 
 Harnesses in the last three rows have no documented way to read a secret from a file, so their config holds the value itself. `maga` flags this in the status line after a sync and in the **Harness** view (`6`). Two points the docs do not state: that Claude Code resolves `${VAR}` in `~/.claude.json` from the `settings.json` `env` block, and that OpenCode accepts `{file:…}` inside MCP fields (it documents the syntax for config strings in general). Values are only added to `settings.json` and the `secrets/` files, never removed.
 
+### `maga exec <server>`
+
+Launches a stdio server from `mcp.toml` with `${VAR}` placeholders resolved at launch, so a harness config can hold just `maga exec <server>` and no secret. Values come from the environment, then `.env.local`, then `secrets/<VAR>` (one trailing newline stripped; this file also fills variables that have a `${VAR:-default}`, beating the default). stdin/stdout/stderr are passed through and the server's exit code becomes maga's. The program is spawned directly, never through a shell (on Windows it is resolved via `PATHEXT`, e.g. `npx` to `npx.cmd`), and on Windows the server dies with maga. Prefer `${VAR}` in `env`: a value in `args` is visible in the process list, and `maga exec` warns about it.
+
+| Exit code | Meaning |
+| :--- | :--- |
+| 78 | Configuration problem: missing variable, unreadable or invalid `mcp.toml`, remote (HTTP) server |
+| 127 | Unknown server, no `command`, or program not found |
+| 126 | Program found but cannot be executed, or an argument cannot be passed safely to a `.cmd`/`.bat` script |
+| other | Exit code of the server itself (these three values can also come from a server) |
 
 ## Quick Start
 

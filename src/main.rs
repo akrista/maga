@@ -253,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(server) = exec_server {
         let Err(e) = crate::domain::exec::run(&paths, &server);
         eprintln!("maga exec: {e}");
-        std::process::exit(3);
+        std::process::exit(e.code);
     }
 
     // MCP serve mode: stdout carries JSON-RPC frames only, so this must come before any print branch.

@@ -74,14 +74,14 @@ fn unknown_and_remote_servers_fail_clearly() {
     let home = tempfile::TempDir::new().unwrap();
     seed(
         home.path(),
-        "[mcps.remote]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\n",
+        "[mcps.remote]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\n[mcps.remote.headers]\nX-Key = \"${MAGA_EXEC_FAKE}\"\n",
     );
     let unknown = maga_exec(home.path(), "nope");
     assert_eq!(unknown.status.code(), Some(127));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("not found"));
     let remote = maga_exec(home.path(), "remote");
     assert_eq!(remote.status.code(), Some(78));
-    assert!(String::from_utf8_lossy(&remote.stderr).contains("not supported"));
+    assert!(String::from_utf8_lossy(&remote.stderr).contains("MAGA_EXEC_FAKE"));
 }
 
 // --- exit codes ---
@@ -100,7 +100,7 @@ fn exit_codes_distinguish_config_from_server_failures() {
         &format!(
             "[mcps.gone]\ntransport = \"stdio\"\ncommand = \"maga-no-such-command-xyz\"\n\
              [mcps.notexec]\ntransport = \"stdio\"\ncommand = {}\n\
-             [mcps.remote]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\n",
+             [mcps.remote]\ntransport = \"http\"\nurl = \"https://example.com/mcp\"\n[mcps.remote.headers]\nX-Key = \"${{MAGA_EXEC_FAKE}}\"\n",
             toml_literal(&junk.to_string_lossy())
         ),
     );

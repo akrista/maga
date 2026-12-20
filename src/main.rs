@@ -107,7 +107,8 @@ enum Command {
     CheckUpdate,
     /// Print the installed maga version (same as `--version`).
     Version,
-    /// Launch an MCP server from the registry with its secrets resolved (stdio passthrough).
+    /// Launch an MCP server from the registry with its secrets resolved. Stdio servers run with
+    /// passthrough; remote (HTTP) servers are bridged to stdio (Streamable HTTP, JSON or SSE).
     Exec {
         /// Server name as listed in mcp.toml.
         server: String,

@@ -47,10 +47,10 @@ pub fn delivery_for(tools: &ToolsConfig, kind: HarnessKind) -> SecretDelivery {
     }
 }
 
-/// Exec delivery applies to stdio servers that reference variables; remote servers keep the
-/// harness default (the HTTP bridge is a later slice).
+/// Exec delivery applies to any server (stdio, or HTTP through the bridge) that references
+/// variables.
 pub fn uses_exec(server: &McpServerConfig) -> bool {
-    server.transport == Transport::Stdio && !server.referenced_env_vars().is_empty()
+    !server.referenced_env_vars().is_empty()
 }
 
 /// `<this maga binary> exec <name>`: JSON/TOML arrays carry the path, so spaces need no quoting.

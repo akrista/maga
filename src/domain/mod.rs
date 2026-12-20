@@ -1,4 +1,5 @@
 pub mod agy;
+pub mod bridge;
 pub mod claude;
 pub mod copilot;
 pub mod exec;

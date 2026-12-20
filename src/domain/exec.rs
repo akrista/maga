@@ -1,7 +1,8 @@
 //! `maga exec <server>`: launch a canonical MCP server with its secrets resolved at the last
 //! moment, so harness configs can hold a plain `maga exec <server>` command and no secret.
-//! stdin/stdout/stderr are inherited (the harness talks straight to the server); maga never
-//! touches the shell or profile.
+//! stdio servers inherit stdin/stdout/stderr (the harness talks straight to the server); remote
+//! (HTTP) servers are bridged by `bridge`: stdio towards the harness, Streamable HTTP towards
+//! the URL. maga never touches the shell or profile.
 //!
 //! Resolved values never reach a shell: the program is located (PATHEXT-aware on Windows) and
 //! spawned directly, so values are passed as plain arguments and environment variables.
@@ -52,32 +53,76 @@ pub struct ResolvedLaunch {
     pub argv_value_indexes: Vec<usize>,
 }
 
+/// A remote server ready to bridge: `url` and `headers` resolved.
+pub struct ResolvedRemote {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    /// Every secret-bearing string (variable values and resolved header values), only used to
+    /// scrub error text so nothing secret reaches stdout, stderr or a JSON-RPC error.
+    pub secrets: Vec<String>,
+}
+
+/// What `maga exec <name>` runs: a local process or the stdio<->HTTP bridge.
+pub enum Launch {
+    Stdio(ResolvedLaunch),
+    Http(ResolvedRemote),
+}
+
+fn check_no_missing_vars(
+    server: &McpServerConfig,
+    env: &BTreeMap<String, String>,
+) -> Result<(), ExecError> {
+    let missing: Vec<String> = server
+        .referenced_env_vars()
+        .into_iter()
+        .filter(|v| !env.contains_key(v))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ExecError::new(
+        EXIT_CONFIG,
+        format!(
+            "missing variable(s) {}: add to .env.local, the secrets dir or the environment",
+            missing.join(", ")
+        ),
+    ))
+}
+
+/// Resolves `${VAR}` placeholders in the `url` and `headers` of a remote server. Errors name the
+/// missing variables only, never any value.
+pub fn resolve_remote(
+    server: &McpServerConfig,
+    env: &BTreeMap<String, String>,
+) -> Result<ResolvedRemote, ExecError> {
+    check_no_missing_vars(server, env)?;
+    let resolved = server.interpolate(env);
+    let url = resolved
+        .url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| ExecError::new(EXIT_CONFIG, "remote server has no `url`"))?;
+    let secrets = server
+        .referenced_env_vars_with_defaults()
+        .iter()
+        .filter_map(|v| env.get(v).cloned())
+        .chain(resolved.headers.values().cloned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(ResolvedRemote {
+        url,
+        headers: resolved.headers,
+        secrets,
+    })
+}
+
 /// Resolves `${VAR}` placeholders in command, args and env from `env`. Errors name the missing
 /// variables only, never any value.
 pub fn resolve(
     server: &McpServerConfig,
     env: &BTreeMap<String, String>,
 ) -> Result<ResolvedLaunch, ExecError> {
-    if server.transport == Transport::Http {
-        return Err(ExecError::new(
-            EXIT_CONFIG,
-            "remote (HTTP) servers are not supported by `maga exec` yet (a stdio bridge is planned)",
-        ));
-    }
-    let missing: Vec<String> = server
-        .referenced_env_vars()
-        .into_iter()
-        .filter(|v| !env.contains_key(v))
-        .collect();
-    if !missing.is_empty() {
-        return Err(ExecError::new(
-            EXIT_CONFIG,
-            format!(
-                "missing variable(s) {}: add to .env.local, the secrets dir or the environment",
-                missing.join(", ")
-            ),
-        ));
-    }
+    check_no_missing_vars(server, env)?;
     let argv_value_indexes = server
         .args
         .iter()
@@ -147,7 +192,7 @@ fn is_plain_name(s: &str) -> bool {
     !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT"))
 }
 
-pub fn load_launch(paths: &StoragePaths, name: &str) -> Result<ResolvedLaunch, ExecError> {
+pub fn load_launch(paths: &StoragePaths, name: &str) -> Result<Launch, ExecError> {
     let text = std::fs::read_to_string(&paths.mcp_toml).map_err(|e| {
         ExecError::new(
             EXIT_CONFIG,
@@ -161,7 +206,11 @@ pub fn load_launch(paths: &StoragePaths, name: &str) -> Result<ResolvedLaunch, E
             format!("server `{name}` not found in {}", paths.mcp_toml.display()),
         )
     })?;
-    resolve(server, &load_env(paths, server))
+    let env = load_env(paths, server);
+    match server.transport {
+        Transport::Http => resolve_remote(server, &env).map(Launch::Http),
+        Transport::Stdio => resolve(server, &env).map(Launch::Stdio),
+    }
 }
 
 /// Finds `command` the way Windows would with PATHEXT: bare names are searched in `dirs`, names
@@ -263,7 +312,13 @@ fn bat_arg_index(_args: &[String]) -> Option<usize> {
 
 /// Never returns on success: the server's exit code becomes ours.
 pub fn run(paths: &StoragePaths, name: &str) -> Result<std::convert::Infallible, ExecError> {
-    let launch = load_launch(paths, name)?;
+    let launch = match load_launch(paths, name)? {
+        Launch::Stdio(launch) => launch,
+        Launch::Http(remote) => {
+            crate::domain::bridge::run(name, &remote);
+            std::process::exit(0)
+        }
+    };
     if !launch.argv_value_indexes.is_empty() {
         let indexes: Vec<String> = launch
             .argv_value_indexes
@@ -398,10 +453,19 @@ mod tests {
     }
 
     #[test]
-    fn http_servers_are_not_supported_yet() {
-        let s = McpServerConfig::new_http("https://example.com/mcp");
-        let err = resolve(&s, &env(&[])).unwrap_err();
-        assert!(err.message.contains("not supported"), "{err}");
+    fn remote_url_and_headers_resolve_and_collect_secrets_for_scrubbing() {
+        let mut s = McpServerConfig::new_http("https://example.com/${PATH_X:-mcp}");
+        s.headers.insert("X-Api-Key".into(), "${KEY}".into());
+        s.headers.insert("Accept-Language".into(), "en".into());
+        let remote = resolve_remote(&s, &env(&[("KEY", "k-1")])).ok().unwrap();
+        assert_eq!(remote.url, "https://example.com/mcp");
+        assert_eq!(remote.headers["X-Api-Key"], "k-1");
+        assert!(remote.secrets.contains(&"k-1".to_string()));
+        let err = resolve_remote(&s, &env(&[])).err().unwrap();
+        assert!(
+            err.message.contains("KEY") && err.code == EXIT_CONFIG,
+            "{err}"
+        );
     }
 
     fn seeded_paths(dir: &tempfile::TempDir) -> StoragePaths {

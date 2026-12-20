@@ -125,16 +125,18 @@ Harnesses in the last three rows have no documented way to read a secret from a 
 
 ### `maga exec <server>`
 
-Launches a stdio server from `mcp.toml` with `${VAR}` placeholders resolved at launch, so a harness config can hold just `maga exec <server>` and no secret. Values come from the environment, then `.env.local`, then `secrets/<VAR>` (one trailing newline stripped; this file also fills variables that have a `${VAR:-default}`, beating the default). stdin/stdout/stderr are passed through and the server's exit code becomes maga's. The program is spawned directly, never through a shell (on Windows it is resolved via `PATHEXT`, e.g. `npx` to `npx.cmd`), and on Windows the server dies with maga. Prefer `${VAR}` in `env`: a value in `args` is visible in the process list, and `maga exec` warns about it.
+Launches a server from `mcp.toml` with `${VAR}` placeholders resolved at launch, so a harness config can hold just `maga exec <server>` and no secret. Values come from the environment, then `.env.local`, then `secrets/<VAR>` (one trailing newline stripped; this file also fills variables that have a `${VAR:-default}`, beating the default). stdin/stdout/stderr are passed through and the server's exit code becomes maga's. The program is spawned directly, never through a shell (on Windows it is resolved via `PATHEXT`, e.g. `npx` to `npx.cmd`), and on Windows the server dies with maga. Prefer `${VAR}` in `env`: a value in `args` is visible in the process list, and `maga exec` warns about it.
+
+**Remote (HTTP) servers.** `maga exec <server>` also works for a server with a `url`: maga acts as a stdio MCP server towards the harness (one JSON-RPC message per line on stdin/stdout) and forwards each message as a Streamable HTTP POST to the `url`, with `headers` and `url` resolved from the same sources as above. It sends `Accept: application/json, text/event-stream`, keeps the `Mcp-Session-Id` from the initialize response, handles JSON and SSE replies (one JSON message per stdout line), prints nothing for notifications (HTTP 202), answers a failed request with a JSON-RPC error (`-32000`, status code only), and on stdin EOF sends a `DELETE` for the session and exits 0. Errors and logs never include header values. Limits: no standalone GET stream for server-initiated messages outside a reply, no resumption of dropped SSE streams, no OAuth flow (use a static header).
 
 | Exit code | Meaning |
 | :--- | :--- |
-| 78 | Configuration problem: missing variable, unreadable or invalid `mcp.toml`, remote (HTTP) server |
+| 78 | Configuration problem: missing variable, unreadable or invalid `mcp.toml` |
 | 127 | Unknown server, no `command`, or program not found |
 | 126 | Program found but cannot be executed, or an argument cannot be passed safely to a `.cmd`/`.bat` script |
 | other | Exit code of the server itself (these three values can also come from a server) |
 
-**Opt-in exec mode.** Set `secrets_via_exec = true` under `[tools.<harness>]` in `settings.toml` and every stdio server that references `${VAR}`s is written as `<absolute path of this maga binary> exec <server>` with no env or secret-bearing args; `maga exec` resolves the values at launch. Remote (HTTP) servers keep the delivery above and are listed as warnings. `maga` never removes existing `settings.json` `env` entries or literals: `--check`, `--sync` and the `check_drift`/`sync` tools report `plaintext secrets remain in <file>: N entries (names)` instead.
+**Opt-in exec mode.** Set `secrets_via_exec = true` under `[tools.<harness>]` in `settings.toml` and every server (stdio or remote) that references `${VAR}`s is written as `<absolute path of this maga binary> exec <server>` with no env or secret-bearing args; `maga exec` resolves the values at launch. `maga` never removes existing `settings.json` `env` entries or literals: `--check`, `--sync` and the `check_drift`/`sync` tools report `plaintext secrets remain in <file>: N entries (names)` instead.
 
 
 ## Quick Start

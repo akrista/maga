@@ -66,6 +66,16 @@ pub fn is_exec_stub(server: &McpServerConfig, name: &str) -> bool {
         && server.env.is_empty()
 }
 
+/// A `maga exec <name>` entry whose binary no longer exists (maga moved, reinstalled elsewhere or
+/// deleted): the harness would fail to start the server, so it counts as drift and a sync rewrites it.
+pub fn stub_binary_missing(server: &McpServerConfig, name: &str) -> bool {
+    is_exec_stub(server, name)
+        && server
+            .command
+            .as_deref()
+            .is_some_and(|c| !std::path::Path::new(c).is_file())
+}
+
 /// One-line description of how secrets reach `kind` (shown in the harness view).
 pub fn describe(kind: HarnessKind) -> &'static str {
     match kind {

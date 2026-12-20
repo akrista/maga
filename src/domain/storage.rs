@@ -10,7 +10,8 @@ use crate::domain::model::{
 use crate::domain::opencode::OpenCodeDocument;
 use crate::domain::plugins::{HarnessPlugin, PluginsLedger, discover_all_harness_plugins};
 use crate::domain::secrets::{
-    Delivered, SecretDelivery, delivery_for, exec_stub, is_exec_stub, uses_exec,
+    Delivered, SecretDelivery, delivery_for, exec_stub, is_exec_stub, stub_binary_missing,
+    uses_exec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -579,6 +580,7 @@ impl LoadedConfigs {
                 self.harness_servers(*k).iter().any(|(name, server)| {
                     self.mcp.mcps.get(name).is_some_and(|canon| {
                         is_exec_stub(server, name) != (opted_in && uses_exec(canon))
+                            || stub_binary_missing(server, name)
                     })
                 })
             })
@@ -2289,6 +2291,44 @@ url = "https://mcp.docs.astro.build/mcp"
         );
         assert!(!reloaded.sync_headless(&paths, false).expect("sync"));
         assert!(reloaded.exec_mode_report(&paths).is_empty());
+    }
+
+    #[test]
+    fn exec_stub_pointing_at_a_missing_binary_is_drift_and_sync_repairs_it() {
+        let dir = tempdir().expect("create tempdir");
+        let (paths, mut loaded) = secret_fixture(dir.path());
+        loaded.mcp.mcps.remove("api");
+        opt_in_to_exec(&mut loaded);
+        let canonical = loaded.mcp.mcps.clone();
+        loaded
+            .save_all_with_options(&paths, &canonical, false, None)
+            .expect("save_all");
+
+        // Simulate a moved binary: rewrite the Claude entry to a path that does not exist.
+        let gone = dir.path().join("moved-away").join("maga");
+        let raw = fs::read_to_string(&paths.claude_json).unwrap();
+        let moved = raw.replace(
+            &running_maga().replace('\\', "\\\\"),
+            &gone.to_string_lossy().replace('\\', "\\\\"),
+        );
+        assert_ne!(raw, moved, "the stub path must have been replaced");
+        fs::write(&paths.claude_json, moved).unwrap();
+
+        let mut reloaded = LoadedConfigs::load(&paths).expect("reload");
+        reloaded.config.tools = loaded.config.tools.clone();
+        assert!(
+            reloaded
+                .exec_unconverged_harnesses()
+                .contains(&HarnessKind::Claude),
+            "a stub whose binary is gone must be reported as drift"
+        );
+        assert!(reloaded.sync_headless(&paths, false).expect("sync"));
+        let repaired: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.claude_json).unwrap()).unwrap();
+        assert_eq!(
+            repaired["mcpServers"]["db"]["command"],
+            running_maga().as_str()
+        );
     }
 
     #[test]

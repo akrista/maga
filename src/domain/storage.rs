@@ -5,7 +5,7 @@ use crate::domain::grok::GrokDocument;
 use crate::domain::model::{
     DEFAULT_AGY_CONFIG_PATH, DEFAULT_CLAUDE_CONFIG_PATH, DEFAULT_COPILOT_CONFIG_PATH,
     DEFAULT_GROK_CONFIG_PATH, DEFAULT_OPENCODE_CONFIG_PATH, HarnessKind, MagaConfig, McpRegistry,
-    McpServerConfig, ProfilesConfig, Transport,
+    McpServerConfig, ProfilesConfig,
 };
 use crate::domain::opencode::OpenCodeDocument;
 use crate::domain::plugins::{HarnessPlugin, PluginsLedger, discover_all_harness_plugins};
@@ -551,7 +551,6 @@ impl LoadedConfigs {
                 let mut servers = self.harness_servers(k).clone();
                 for (name, server) in &mut servers {
                     if let Some(canon) = self.mcp.mcps.get(name)
-                        && canon.transport == Transport::Stdio
                         && is_exec_stub(server, name)
                     {
                         *server = McpServerConfig {
@@ -569,7 +568,7 @@ impl LoadedConfigs {
     }
 
     /// Enabled harnesses whose entries disagree with their exec opt-in: a secret-referencing
-    /// stdio server that is not a `maga exec` stub while opted in, or a stub while opted out.
+    /// server that is not a `maga exec` stub while opted in, or a stub while opted out.
     pub fn exec_unconverged_harnesses(&self) -> Vec<HarnessKind> {
         HarnessKind::ALL
             .into_iter()
@@ -586,7 +585,7 @@ impl LoadedConfigs {
     }
 
     /// Warnings for harnesses in exec mode, by server and variable name only (never values):
-    /// secrets still in plaintext on disk, and remote servers the exec mode cannot cover yet.
+    /// secrets still in plaintext on disk.
     pub fn exec_mode_report(&self, paths: &StoragePaths) -> Vec<String> {
         let mut report = Vec::new();
         for kind in HarnessKind::ALL {
@@ -607,15 +606,6 @@ impl LoadedConfigs {
                     {
                         plaintext.push(name.clone());
                     }
-                } else if canon.transport == Transport::Http
-                    && !canon.referenced_env_vars().is_empty()
-                    && canon.enabled_for_harness(kind)
-                {
-                    report.push(format!(
-                        "remote server `{name}` keeps its secret headers in {} \
-                         (exec mode does not cover HTTP servers yet)",
-                        file.display()
-                    ));
                 }
             }
             if !plaintext.is_empty() {
@@ -2325,7 +2315,7 @@ url = "https://mcp.docs.astro.build/mcp"
     }
 
     #[test]
-    fn exec_mode_keeps_http_servers_as_today_and_warns() {
+    fn exec_mode_writes_http_servers_as_stubs_with_no_secret_left_behind() {
         let dir = tempdir().expect("create tempdir");
         let (paths, mut loaded) = secret_fixture(dir.path());
         opt_in_to_exec(&mut loaded);
@@ -2334,28 +2324,26 @@ url = "https://mcp.docs.astro.build/mcp"
             .save_all_with_options(&paths, &canonical, false, None)
             .expect("save_all");
 
-        // Remote server: Claude keeps `${VAR}` + value in settings env, Grok its literal.
-        let claude = fs::read_to_string(&paths.claude_json).unwrap();
-        assert!(claude.contains("Bearer ${MAGA_TEST_DB_PASS}"));
-        let settings =
-            fs::read_to_string(dir.path().join(".claude").join("settings.json")).unwrap();
-        assert!(settings.contains("MAGA_TEST_DB_PASS"));
-        assert!(
-            fs::read_to_string(&paths.grok_toml)
-                .unwrap()
-                .contains(FAKE_SECRET)
-        );
+        // The remote server is now a stdio `maga exec api` entry everywhere: no header, no URL,
+        // no secret on disk outside .env.local (the canonical mcp.toml keeps the URL).
+        let text = all_files_text(dir.path());
+        assert!(!text.contains(FAKE_SECRET));
+        let claude: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&paths.claude_json).unwrap()).unwrap();
+        let api = &claude["mcpServers"]["api"];
+        assert_eq!(api["type"], "stdio");
+        assert_eq!(api["args"], serde_json::json!(["exec", "api"]));
+        assert!(api.get("headers").is_none() && api.get("url").is_none());
 
-        let report = loaded.exec_mode_report(&paths);
+        // Converged, idempotent, and nothing to warn about.
+        let mut reloaded = LoadedConfigs::load(&paths).expect("reload");
+        reloaded.config.tools = loaded.config.tools.clone();
         assert_eq!(
-            report
-                .iter()
-                .filter(|w| w.contains("remote server `api`"))
-                .count(),
-            5
+            reloaded.check_headless(&paths),
+            crate::domain::reconcile::ConvergenceStatus::Converged
         );
-        // The report never carries a value.
-        assert!(report.iter().all(|w| !w.contains(FAKE_SECRET)));
+        assert!(!reloaded.sync_headless(&paths, false).expect("sync"));
+        assert!(reloaded.exec_mode_report(&paths).is_empty());
     }
 
     #[test]

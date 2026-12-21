@@ -268,6 +268,17 @@ fn block_value<'a>(block: &'a [String], key: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
+/// Where qmd says a collection lives. `collection list` omits the path in current qmd
+/// releases, so fall back to `collection show <name>`.
+fn collection_path(root: &Path, collection: &str, block: &[String]) -> Option<String> {
+    if let Some(p) = block_value(block, "Path:") {
+        return Some(p.to_string());
+    }
+    let shown = qmd(root, &["collection", "show", collection]).ok()?;
+    let lines: Vec<String> = shown.lines().map(|l| l.trim().to_string()).collect();
+    block_value(&lines, "Path:").map(str::to_string)
+}
+
 fn first_number(s: &str) -> Option<usize> {
     s.split(|c: char| !c.is_ascii_digit())
         .find(|p| !p.is_empty())?
@@ -427,10 +438,14 @@ fn qmd_checks(
         return;
     };
     let registered = collection_block(&status, &collection);
-    let path = block_value(&block, "Path:")
-        .or_else(|| registered.as_deref().and_then(|b| block_value(b, "Path:")));
+    let path = collection_path(root, &collection, &block).or_else(|| {
+        registered
+            .as_deref()
+            .and_then(|b| block_value(b, "Path:"))
+            .map(str::to_string)
+    });
     let expected = entry.content_path();
-    match path {
+    match path.as_deref() {
         Some(p) if !same_dir(p, &expected) => {
             report.push(
                 Mark::Fail,
@@ -570,8 +585,8 @@ pub fn sync(name: &str, entry: &WikiEntry, pull: bool) -> Result<SyncOutcome, St
             ));
         }
         Some(block) => {
-            if let Some(p) = block_value(&block, "Path:")
-                && !same_dir(p, &content)
+            if let Some(p) = collection_path(&root, &collection, &block)
+                && !same_dir(&p, &content)
             {
                 return Err(format!(
                     "wiki '{name}': collection '{collection}' points at {p}, not {}; run `qmd collection remove {collection}` and sync again",

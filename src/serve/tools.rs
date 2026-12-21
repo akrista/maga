@@ -457,11 +457,13 @@ fn with_project<R>(
         .to_string_lossy()
         .into_owned();
     let enabled = loaded.config.tools.enabled_harnesses();
+    let claude_json = paths.effective_claude_path(&loaded.config);
     let inputs = project::Inputs {
         registry: &loaded.mcp.mcps,
         profiles: &loaded.profiles,
         enabled: &enabled,
         exe: &exe,
+        claude_json: &claude_json,
     };
     let cwd = working_dir();
     if !need_project {

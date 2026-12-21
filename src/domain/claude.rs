@@ -193,7 +193,14 @@ impl ClaudeDocument {
         sync_mcp_toggle_arrays(&mut root, canonical, &self.servers, &raw_mcp_names, false);
 
         if let Some(Value::Object(projects)) = root.get_mut("projects") {
-            for env_val in projects.values_mut() {
+            for (path, env_val) in projects.iter_mut() {
+                // `maga project sync` owns the MCP state of projects that declare a project.toml.
+                if std::path::Path::new(path)
+                    .join(".maga/project.toml")
+                    .is_file()
+                {
+                    continue;
+                }
                 if let Value::Object(env_obj) = env_val {
                     sync_mcp_toggle_arrays(env_obj, canonical, &self.servers, &raw_mcp_names, true);
                 }

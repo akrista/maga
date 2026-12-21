@@ -628,11 +628,13 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
         Err(e) => return fail(format!("cannot resolve the maga binary: {e}")),
     };
     let enabled = loaded.config.tools.enabled_harnesses();
+    let claude_json = paths.effective_claude_path(&loaded.config);
     let inputs = project::Inputs {
         registry: &loaded.mcp.mcps,
         profiles: &loaded.profiles,
         enabled: &enabled,
         exe: &exe,
+        claude_json: &claude_json,
     };
     if let ProjectAction::Init { profile, force } = &action {
         let root = project::init_root(&cwd);

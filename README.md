@@ -164,7 +164,7 @@ maga project sync [--update]         # write MCP files, git-ignore them, install
 
 | Harness | Project MCP file written | Confidence |
 | :--- | :--- | :--- |
-| **Claude Code** | `.mcp.json` (`mcpServers`; Claude asks once to approve each server) | high, [docs](https://code.claude.com/docs/en/mcp) |
+| **Claude Code** | `.mcp.json` (`mcpServers`); approval and per-project state below | high, [docs](https://code.claude.com/docs/en/mcp) |
 | **GitHub Copilot CLI** | `.github/mcp.json` (`mcpServers`; also reads `.mcp.json`; ignores `.vscode/mcp.json`) | high, [docs](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
 | **Antigravity** | `.agents/mcp_config.json` (`mcpServers`) | medium: older docs show other paths, [docs](https://antigravity.google/docs/ide-mcp) |
 | **OpenCode** | `opencode.json` (`mcp.<name>`, or `mcp.servers.<name>` if the file already uses it) | medium: the schema changed between versions, [docs](https://opencode.ai/docs/mcp-servers/) |
@@ -173,7 +173,12 @@ maga project sync [--update]         # write MCP files, git-ignore them, install
 - **Never a secret value**: a server that references `${VAR}` is always written as a `maga exec <name>` stub (regardless of `secrets_via_exec`), because these files live in a repository. A server holding a literal secret in `mcp.toml` is refused.
 - **Ownership**: servers named by the project are (re)written, keeping any extra keys you added. Entries maga does not own are never touched; an unwanted entry is removed only if it is a `maga exec` stub or identical to what maga writes for a registry server. Files are never deleted. Harnesses disabled in `settings.toml` are skipped. A generated file already tracked by git is left out of `.gitignore` (maga says so).
 - **Skills** use the `skills` CLI project scope (no `-g`), run in the project root, so `skills-lock.json` is created and refreshed there. On a fresh clone with a lock file, `skills install` restores the locked versions first. Skills outside `project.toml` are never removed.
-- Project config adds servers on top of your global ones; it does not hide a global server (Claude Code: use its per-project disable).
+- Project config adds servers on top of your global ones. Only Claude Code can hide a global server per project (see below); the other harnesses have no per-project disable that maga could verify, so `exclude` there only keeps a server out of the project file.
+- **Claude Code per-project state** (`maga project check|sync`): Claude also tracks MCP state outside `.mcp.json`. Maga manages three lists and nothing else in them, preserving every other key:
+  - `.claude/settings.local.json` `enabledMcpjsonServers`: servers maga writes to `.mcp.json` are approved here (no prompt; file is git-ignored; needs a trusted folder), and removed again when maga drops its own entry. A server you reject in `disabledMcpjsonServers` (local or shared settings) is reported, never overridden.
+  - `~/.claude.json` `projects["<path>"].disabledMcpServers`: `[mcps] exclude` matches are added (turns a user-scope server off for this project); servers the project selects are removed from it (re-enabled). Names in neither set are untouched. This edits your global file, so run it while Claude Code is closed.
+  - A global `maga sync` leaves the `projects` entry of any folder containing `.maga/project.toml` alone, so it cannot undo this.
+  - Drift shows as `claude (...): not approved / stale approval / not disabled / still disabled`. Docs: [MCP](https://code.claude.com/docs/en/mcp), [settings](https://code.claude.com/docs/en/settings).
 - MCP: `check_project` (read), `sync_project` and `init_project` (need `MAGA_MCP_MUTATIONS=1`).
 
 ### Secret delivery (per harness)

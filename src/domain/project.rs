@@ -116,6 +116,8 @@ pub struct Inputs<'a> {
     pub enabled: &'a [HarnessKind],
     /// The `maga` binary written into `maga exec` stubs.
     pub exe: &'a str,
+    /// Claude Code's global `~/.claude.json`, where it keeps per-project MCP state.
+    pub claude_json: &'a Path,
 }
 
 /// `owner/repo[@skill][#ref]` as used by profile `skills` lists.
@@ -148,6 +150,8 @@ pub struct Resolved {
     pub servers: BTreeSet<String>,
     /// Enabled harnesses minus the project's opt-outs.
     pub harnesses: Vec<HarnessKind>,
+    /// Registry servers matched by `[mcps] exclude` (turned off for the project where possible).
+    pub excluded: BTreeSet<String>,
 }
 
 pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, String> {
@@ -187,9 +191,14 @@ pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, Str
         }
         servers.extend(hits.into_iter().cloned());
     }
-    servers.retain(|n| {
-        inputs.registry[n].enabled && !project.mcps.exclude.iter().any(|p| pattern_matches(p, n))
-    });
+    let is_excluded = |n: &String| project.mcps.exclude.iter().any(|p| pattern_matches(p, n));
+    let excluded: BTreeSet<String> = inputs
+        .registry
+        .keys()
+        .filter(|n| is_excluded(n))
+        .cloned()
+        .collect();
+    servers.retain(|n| inputs.registry[n].enabled && !is_excluded(n));
 
     let mut entries = project.skills.clone();
     for spec in profile.iter().flat_map(|p| &p.skills) {
@@ -206,6 +215,7 @@ pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, Str
         },
         servers,
         harnesses,
+        excluded,
     })
 }
 
@@ -476,6 +486,224 @@ fn plan_files(root: &Path, resolved: &Resolved, inputs: &Inputs) -> Result<Vec<F
 }
 
 // ---------------------------------------------------------------------------------------------
+// Claude Code per-project MCP state
+// ---------------------------------------------------------------------------------------------
+//
+// Claude Code decides which MCP servers are active in a project from two places:
+// - `.mcp.json` servers need approval: `enabledMcpjsonServers` / `disabledMcpjsonServers` /
+//   `enableAllProjectMcpServers` in `.claude/settings.local.json` (or `settings.json`), else it
+//   prompts. Maga writes approvals to the gitignored local file only.
+// - user-scope servers are switched off per project in `~/.claude.json`:
+//   `projects["<path>"].disabledMcpServers`.
+// Maga only adds or removes names it owns: servers it writes to `.mcp.json` (approved), servers
+// matched by `[mcps] exclude` (disabled) and servers the project selects (re-enabled).
+
+const CLAUDE_LOCAL_SETTINGS: &str = ".claude/settings.local.json";
+const CLAUDE_SHARED_SETTINGS: &str = ".claude/settings.json";
+
+fn str_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn listed(list: &[String], name: &str) -> bool {
+    list.iter().any(|e| names_match(e, name))
+}
+
+fn names_match(entry: &str, name: &str) -> bool {
+    entry == name || normalize_mcp_server_name(entry) == normalize_mcp_server_name(name)
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let p = p.replace('\\', "/");
+        let p = p.trim_end_matches('/');
+        if cfg!(windows) {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+/// Removes `remove` from, then appends `add` to, the string list at `key`; other keys and
+/// entries stay as they were.
+fn edit_list(obj: &mut Map<String, Value>, key: &str, remove: &[String], add: &[String]) {
+    let mut list = str_list(obj, key);
+    list.retain(|e| !remove.iter().any(|r| names_match(e, r)));
+    list.extend(add.iter().cloned());
+    obj.insert(
+        key.into(),
+        Value::Array(list.into_iter().map(Value::String).collect()),
+    );
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClaudePlan {
+    local_path: PathBuf,
+    local_root: Map<String, Value>,
+    /// Added to / removed from `enabledMcpjsonServers` in the local settings.
+    approve: Vec<String>,
+    revoke: Vec<String>,
+    /// Rejected by the user in a settings file: reported, never overridden.
+    rejected: Vec<String>,
+    global_path: PathBuf,
+    global_root: Map<String, Value>,
+    project_key: String,
+    /// Added to / removed from `projects[key].disabledMcpServers` in `~/.claude.json`.
+    disable: Vec<String>,
+    enable: Vec<String>,
+}
+
+impl ClaudePlan {
+    fn local_dirty(&self) -> bool {
+        !(self.approve.is_empty() && self.revoke.is_empty())
+    }
+
+    fn global_dirty(&self) -> bool {
+        !(self.disable.is_empty() && self.enable.is_empty())
+    }
+
+    fn dirty(&self) -> bool {
+        self.local_dirty() || self.global_dirty()
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let line = |target: &str, parts: [(&str, &Vec<String>); 2]| {
+            let parts: Vec<String> = parts
+                .iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(label, names)| format!("{label} {}", names.join(", ")))
+                .collect();
+            (!parts.is_empty()).then(|| format!("claude ({target}): {}", parts.join("; ")))
+        };
+        [
+            line(
+                CLAUDE_LOCAL_SETTINGS,
+                [
+                    ("not approved", &self.approve),
+                    ("stale approval", &self.revoke),
+                ],
+            ),
+            line(
+                "~/.claude.json",
+                [
+                    ("not disabled", &self.disable),
+                    ("still disabled", &self.enable),
+                ],
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn apply(&self) -> Result<(), String> {
+        if self.local_dirty() {
+            let mut doc = self.local_root.clone();
+            edit_list(
+                &mut doc,
+                "enabledMcpjsonServers",
+                &self.revoke,
+                &self.approve,
+            );
+            write_root(&self.local_path, false, &doc)?;
+        }
+        if self.global_dirty() {
+            let mut doc = self.global_root.clone();
+            let projects = servers_mut(&mut doc, &["projects"])?;
+            let entry = projects
+                .entry(self.project_key.clone())
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or("a project entry in ~/.claude.json is not an object")?;
+            edit_list(entry, "disabledMcpServers", &self.enable, &self.disable);
+            write_root(&self.global_path, false, &doc)?;
+        }
+        Ok(())
+    }
+}
+
+fn plan_claude(
+    root: &Path,
+    resolved: &Resolved,
+    plans: &[FilePlan],
+    inputs: &Inputs,
+) -> Result<Option<ClaudePlan>, String> {
+    if !resolved.harnesses.contains(&HarnessKind::Claude) {
+        return Ok(None);
+    }
+    let mut plan = ClaudePlan {
+        local_path: root.join(CLAUDE_LOCAL_SETTINGS),
+        global_path: inputs.claude_json.to_path_buf(),
+        ..ClaudePlan::default()
+    };
+    plan.local_root = read_root(&plan.local_path, false)?;
+    if let Some(files) = plans.iter().find(|p| p.kind == HarnessKind::Claude) {
+        let approved = str_list(&plan.local_root, "enabledMcpjsonServers");
+        plan.approve = files
+            .desired
+            .keys()
+            .filter(|n| !listed(&approved, n))
+            .cloned()
+            .collect();
+        plan.revoke = files
+            .stale
+            .iter()
+            .filter(|n| listed(&approved, n))
+            .cloned()
+            .collect();
+        let mut rejected = str_list(&plan.local_root, "disabledMcpjsonServers");
+        let shared = read_root(&root.join(CLAUDE_SHARED_SETTINGS), false)?;
+        rejected.extend(str_list(&shared, "disabledMcpjsonServers"));
+        plan.rejected = files
+            .desired
+            .keys()
+            .filter(|n| listed(&rejected, n))
+            .cloned()
+            .collect();
+    }
+
+    plan.global_root = read_root(&plan.global_path, false)?;
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let existing = plan
+        .global_root
+        .get("projects")
+        .and_then(Value::as_object)
+        .and_then(|m| m.iter().find(|(k, _)| same_path(k, &root_str)));
+    plan.project_key = existing.map_or(root_str, |(k, _)| k.clone());
+    let disabled = existing
+        .and_then(|(_, v)| v.as_object())
+        .map(|o| str_list(o, "disabledMcpServers"))
+        .unwrap_or_default();
+    plan.disable = resolved
+        .excluded
+        .iter()
+        .filter(|n| {
+            let s = &inputs.registry[*n];
+            s.enabled && s.enabled_for_harness(HarnessKind::Claude)
+        })
+        .filter(|n| !listed(&disabled, n))
+        .map(|n| normalize_mcp_server_name(n))
+        .collect();
+    plan.enable = resolved
+        .servers
+        .iter()
+        .filter(|n| listed(&disabled, n))
+        .map(|n| normalize_mcp_server_name(n))
+        .collect();
+    Ok(Some(plan))
+}
+
+// ---------------------------------------------------------------------------------------------
 // .gitignore
 // ---------------------------------------------------------------------------------------------
 
@@ -553,23 +781,38 @@ impl ProjectReport {
     }
 }
 
-fn files_after(plans: &[FilePlan]) -> Vec<&'static str> {
-    plans
+fn files_after(plans: &[FilePlan], claude: Option<&ClaudePlan>) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = plans
         .iter()
         .filter(|p| p.path.exists() || p.dirty())
         .map(|p| p.rel)
-        .collect()
+        .collect();
+    if claude.is_some_and(|c| c.local_path.exists() || c.local_dirty()) {
+        out.push(CLAUDE_LOCAL_SETTINGS);
+    }
+    out
 }
 
-fn mcp_report(root: &Path, plans: &[FilePlan]) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mcp = plans
+fn mcp_report(
+    root: &Path,
+    plans: &[FilePlan],
+    claude: Option<&ClaudePlan>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut mcp: Vec<String> = plans
         .iter()
         .filter(|p| p.dirty())
         .map(FilePlan::line)
         .collect();
+    mcp.extend(claude.map(ClaudePlan::lines).unwrap_or_default());
     let mut not_ignored = Vec::new();
     let mut notes = Vec::new();
-    for rel in files_after(plans) {
+    if let Some(c) = claude.filter(|c| !c.rejected.is_empty()) {
+        notes.push(format!(
+            "Claude Code rejects {} (disabledMcpjsonServers); maga does not override that",
+            c.rejected.join(", ")
+        ));
+    }
+    for rel in files_after(plans, claude) {
         // A file that will be created counts as not ignored until sync adds it.
         match needs_ignore(root, rel) {
             Some(true) => not_ignored.push(rel.to_string()),
@@ -603,7 +846,8 @@ pub fn check(
 ) -> Result<ProjectReport, String> {
     let resolved = resolve(project, inputs)?;
     let plans = plan_files(root, &resolved, inputs)?;
-    let (mcp, not_ignored, notes) = mcp_report(root, &plans);
+    let claude = plan_claude(root, &resolved, &plans, inputs)?;
+    let (mcp, not_ignored, notes) = mcp_report(root, &plans, claude.as_ref());
     Ok(ProjectReport {
         skills: skills_report(root, &resolved)?,
         mcp,
@@ -628,12 +872,17 @@ pub fn sync(
 ) -> Result<ProjectOutcome, String> {
     let resolved = resolve(project, inputs)?;
     let plans = plan_files(root, &resolved, inputs)?;
+    let claude = plan_claude(root, &resolved, &plans, inputs)?;
     let mut applied = Vec::new();
     for plan in plans.iter().filter(|p| p.dirty()) {
         plan.apply()?;
         applied.push(format!("wrote {}", plan.line()));
     }
-    let to_ignore: Vec<&str> = files_after(&plans)
+    if let Some(c) = claude.as_ref().filter(|c| c.dirty()) {
+        c.apply()?;
+        applied.extend(c.lines().into_iter().map(|l| format!("wrote {l}")));
+    }
+    let to_ignore: Vec<&str> = files_after(&plans, claude.as_ref())
         .into_iter()
         .filter(|rel| needs_ignore(root, rel) == Some(true))
         .collect();
@@ -787,6 +1036,7 @@ mod tests {
             profiles: prof,
             enabled: &HarnessKind::ALL,
             exe: "/bin/maga",
+            claude_json: Path::new("/nonexistent/.claude.json"),
         }
     }
 
@@ -863,6 +1113,100 @@ mod tests {
             serde_json::json!({"tools":["x"],"type":"stdio","command":"new"})
         );
         assert_eq!(merge_entry(Some(&merged), &desired), merged);
+    }
+
+    #[test]
+    fn claude_state_is_approved_disabled_idempotent_and_never_steals_user_entries() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let global = dir.path().join("claude.json");
+        let key = root.to_string_lossy().replace('\\', "/");
+        let write =
+            |p: &Path, v: Value| std::fs::write(p, serde_json::to_string(&v).unwrap()).unwrap();
+        let read = |p: &Path| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        let local = root.join(CLAUDE_LOCAL_SETTINGS);
+        write(
+            &local,
+            serde_json::json!({"theme":"x","enabledMcpjsonServers":["mine"],"permissions":{"allow":["a"]}}),
+        );
+        write(
+            &global,
+            serde_json::json!({"numStartups":3,"projects":{key.clone():{"allowedTools":[],"disabledMcpServers":["theirs","docs"]},"other":{"disabledMcpServers":["spotify"]}}}),
+        );
+        let project = ProjectConfig::parse(
+            "[mcps]\ninclude=['docs','db']\nexclude=['spotify']\n[harnesses]\ncopilot=false\n",
+        )
+        .unwrap();
+        let mut inp = inputs(&reg, &prof);
+        inp.claude_json = &global;
+
+        let before = check(&root, &project, &inp).unwrap();
+        assert!(
+            before
+                .mcp
+                .iter()
+                .any(|l| l.contains("not approved db, docs"))
+        );
+        assert!(
+            before
+                .mcp
+                .iter()
+                .any(|l| l.contains("not disabled spotify; still disabled docs"))
+        );
+        sync(&root, &project, &inp, false).unwrap();
+        assert!(!check(&root, &project, &inp).unwrap().is_drift());
+
+        let settings = read(&local);
+        assert_eq!(settings["theme"], "x");
+        assert_eq!(settings["permissions"]["allow"][0], "a");
+        assert_eq!(
+            settings["enabledMcpjsonServers"],
+            serde_json::json!(["mine", "db", "docs"])
+        );
+        let g = read(&global);
+        assert_eq!(g["numStartups"], 3);
+        assert_eq!(
+            g["projects"]["other"]["disabledMcpServers"],
+            serde_json::json!(["spotify"])
+        );
+        assert_eq!(g["projects"][&key]["allowedTools"], serde_json::json!([]));
+        assert_eq!(
+            g["projects"][&key]["disabledMcpServers"],
+            serde_json::json!(["theirs", "spotify"])
+        );
+
+        // A second sync changes nothing; dropping a server revokes only maga's own approval.
+        let snapshot = (
+            std::fs::read(&local).unwrap(),
+            std::fs::read(&global).unwrap(),
+        );
+        sync(&root, &project, &inp, false).unwrap();
+        assert_eq!(
+            snapshot,
+            (
+                std::fs::read(&local).unwrap(),
+                std::fs::read(&global).unwrap()
+            )
+        );
+        let narrower =
+            ProjectConfig::parse("[mcps]\ninclude=['docs']\nexclude=['spotify']\n").unwrap();
+        sync(&root, &narrower, &inp, false).unwrap();
+        assert_eq!(
+            read(&local)["enabledMcpjsonServers"],
+            serde_json::json!(["mine", "docs"])
+        );
+
+        // A user rejection is reported, not overridden.
+        write(
+            &local,
+            serde_json::json!({"disabledMcpjsonServers":["docs"]}),
+        );
+        let rejected = check(&root, &narrower, &inp).unwrap();
+        assert!(rejected.notes.iter().any(|n| n.contains("rejects docs")));
     }
 
     #[test]

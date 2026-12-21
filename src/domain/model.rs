@@ -1580,7 +1580,12 @@ impl SingleServerSnippet {
     }
 }
 
-/// Profile definition specifying included/excluded server names or glob patterns.
+/// Reusable named set of MCP servers and skills, usable globally (`active_profile`) and from a
+/// project (`.maga/project.toml`: `profile = "name"`).
+///
+/// `mcps` is the modern spelling of `include` (names or glob patterns from the registry); both
+/// are honored so existing `profiles.toml` files keep working unchanged. `skills` entries are
+/// `owner/repo[@skill][#ref]` specs and only matter for projects.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProfileDefinition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1589,18 +1594,32 @@ pub struct ProfileDefinition {
     pub include: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
 }
 
 impl ProfileDefinition {
+    fn patterns(&self) -> impl Iterator<Item = &String> {
+        self.include.iter().chain(&self.mcps)
+    }
+
     pub fn matches_server(&self, server_name: &str) -> bool {
         let excluded = self.exclude.iter().any(|p| pattern_matches(p, server_name));
         if excluded {
             return false;
         }
-        if self.include.is_empty() || self.include.iter().any(|p| p == "*") {
+        if self.patterns().next().is_none() || self.patterns().any(|p| p == "*") {
             return true;
         }
-        self.include.iter().any(|p| pattern_matches(p, server_name))
+        self.patterns().any(|p| pattern_matches(p, server_name))
+    }
+
+    /// Whether the profile names servers explicitly. A project only takes servers from profiles
+    /// that do (an empty `include` means "everything" globally, never "everything" per project).
+    pub fn selects_servers(&self) -> bool {
+        self.patterns().next().is_some()
     }
 }
 

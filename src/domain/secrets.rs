@@ -66,6 +66,30 @@ pub fn is_exec_stub(server: &McpServerConfig, name: &str) -> bool {
         && server.env.is_empty()
 }
 
+/// [`is_exec_stub`] for a raw harness entry (JSON object): `command` as a string plus `args`, or
+/// `command` as an array (OpenCode). Any binary path counts.
+pub fn is_exec_stub_value(entry: &serde_json::Value, name: &str) -> bool {
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let line = match entry.get("command") {
+        Some(serde_json::Value::String(cmd)) => {
+            let mut line = vec![cmd.clone()];
+            line.extend(entry.get("args").map(strings).unwrap_or_default());
+            line
+        }
+        Some(array) => strings(array),
+        None => return false,
+    };
+    line.len() == 3 && line[1] == "exec" && line[2] == name
+}
+
 /// A `maga exec <name>` entry whose binary no longer exists (maga moved, reinstalled elsewhere or
 /// deleted): the harness would fail to start the server, so it counts as drift and a sync rewrites it.
 pub fn stub_binary_missing(server: &McpServerConfig, name: &str) -> bool {

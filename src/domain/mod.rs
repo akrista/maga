@@ -9,6 +9,7 @@ pub mod model;
 pub mod opencode;
 pub mod plugins;
 pub mod probe;
+pub mod project;
 pub mod reconcile;
 pub mod refs;
 pub mod secrets;

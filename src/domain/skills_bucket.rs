@@ -67,7 +67,7 @@ impl Bucket {
 }
 
 impl BucketEntry {
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         let bad =
             |what: &str, v: &str| format!("skills.toml: invalid {what} '{v}' in '{}'", self.source);
         let repo_ok = self
@@ -92,7 +92,7 @@ impl BucketEntry {
     }
 
     /// Harnesses this entry targets: its own list, or every harness maga syncs.
-    fn targets(&self, enabled: &[HarnessKind]) -> Vec<HarnessKind> {
+    pub(crate) fn targets(&self, enabled: &[HarnessKind]) -> Vec<HarnessKind> {
         let wanted: Option<Vec<HarnessKind>> = self
             .harnesses
             .as_ref()
@@ -104,16 +104,16 @@ impl BucketEntry {
             .collect()
     }
 
-    fn selects(&self, skill: &InstalledSkill) -> bool {
+    pub(crate) fn selects(&self, skill: &InstalledSkill, scope: SkillScope) -> bool {
         // `path: null` = recorded in the lockfile but missing on disk, i.e. not installed.
         skill.path.is_some()
-            && skill.scope() == SkillScope::Global
+            && skill.scope() == scope
             && skill.source.as_deref() == Some(self.source.as_str())
             && (self.names.is_empty() || self.names.contains(&skill.name))
     }
 
     /// `owner/repo` or `owner/repo#ref`, as `skills add` accepts it.
-    fn package(&self) -> String {
+    pub(crate) fn package(&self) -> String {
         match &self.git_ref {
             Some(r) => format!("{}#{r}", self.source),
             None => self.source.clone(),
@@ -121,7 +121,7 @@ impl BucketEntry {
     }
 }
 
-fn parse_harness(key: &str) -> Option<HarnessKind> {
+pub(crate) fn parse_harness(key: &str) -> Option<HarnessKind> {
     let key = key.to_ascii_lowercase();
     HarnessKind::ALL.into_iter().find(|h| h.key() == key)
 }
@@ -186,6 +186,7 @@ pub fn compare(
     installed: &[InstalledSkill],
     enabled: &[HarnessKind],
     outdated: &BTreeSet<String>,
+    scope: SkillScope,
 ) -> Report {
     let mut report = Report {
         strict: bucket.strict,
@@ -194,8 +195,10 @@ pub fn compare(
     let mut managed: BTreeSet<&str> = BTreeSet::new();
     for entry in &bucket.entries {
         let targets = entry.targets(enabled);
-        let matching: Vec<&InstalledSkill> =
-            installed.iter().filter(|s| entry.selects(s)).collect();
+        let matching: Vec<&InstalledSkill> = installed
+            .iter()
+            .filter(|s| entry.selects(s, scope))
+            .collect();
         if entry.names.is_empty() {
             if matching.is_empty() {
                 report.missing.push(format!("{}:*", entry.source));
@@ -228,11 +231,7 @@ pub fn compare(
     }
     report.unmanaged = installed
         .iter()
-        .filter(|s| {
-            s.scope() == SkillScope::Global
-                && s.source.is_some()
-                && !managed.contains(s.name.as_str())
-        })
+        .filter(|s| s.scope() == scope && s.source.is_some() && !managed.contains(s.name.as_str()))
         .map(|s| s.name.clone())
         .collect();
     report
@@ -252,8 +251,15 @@ pub fn parse_check_output(raw: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn upstream_updates(cwd: &Path) -> Result<BTreeSet<String>, String> {
-    let (ok, stdout) = skills::run_skills_status(&["check".into(), "-g".into()], cwd)?;
+fn scope_flag(scope: SkillScope) -> &'static str {
+    match scope {
+        SkillScope::Global => "-g",
+        SkillScope::Project => "-p",
+    }
+}
+
+fn upstream_updates(cwd: &Path, scope: SkillScope) -> Result<BTreeSet<String>, String> {
+    let (ok, stdout) = skills::run_skills_status(&["check".into(), scope_flag(scope).into()], cwd)?;
     let found = parse_check_output(&stdout);
     // `skills check` exits 1 both for "updates available" and for failures.
     if ok || !found.is_empty() || stdout.contains("can be updated") {
@@ -267,28 +273,39 @@ fn snapshot(
     bucket: &Bucket,
     enabled: &[HarnessKind],
     cwd: &Path,
+    scope: SkillScope,
 ) -> Result<(Report, Vec<InstalledSkill>), String> {
     let installed = skills::list_installed(cwd)?;
     let any_unpinned_installed = bucket
         .entries
         .iter()
-        .any(|e| e.git_ref.is_none() && installed.iter().any(|s| e.selects(s)));
+        .any(|e| e.git_ref.is_none() && installed.iter().any(|s| e.selects(s, scope)));
     let (updates, outdated_error) = if any_unpinned_installed {
-        match upstream_updates(cwd) {
+        match upstream_updates(cwd, scope) {
             Ok(u) => (u, None),
             Err(e) => (BTreeSet::new(), Some(e)),
         }
     } else {
         (BTreeSet::new(), None)
     };
-    let mut report = compare(bucket, &installed, enabled, &updates);
+    let mut report = compare(bucket, &installed, enabled, &updates, scope);
     report.outdated_error = outdated_error;
     Ok((report, installed))
 }
 
 /// Read-only drift report.
-pub fn check(bucket: &Bucket, enabled: &[HarnessKind], cwd: &Path) -> Result<Report, String> {
-    snapshot(bucket, enabled, cwd).map(|(report, _)| report)
+pub fn check(
+    bucket: &Bucket,
+    enabled: &[HarnessKind],
+    cwd: &Path,
+    scope: SkillScope,
+) -> Result<Report, String> {
+    snapshot(bucket, enabled, cwd, scope).map(|(report, _)| report)
+}
+
+/// `skills add/remove` act on the project by default; only the global scope needs a flag.
+fn global_flag(scope: SkillScope) -> Option<String> {
+    (scope == SkillScope::Global).then(|| "-g".to_string())
 }
 
 /// CLI invocations that make the installed state match the bucket.
@@ -296,12 +313,15 @@ fn actions(
     bucket: &Bucket,
     installed: &[InstalledSkill],
     enabled: &[HarnessKind],
+    scope: SkillScope,
 ) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for entry in &bucket.entries {
         let targets = entry.targets(enabled);
-        let matching: Vec<&InstalledSkill> =
-            installed.iter().filter(|s| entry.selects(s)).collect();
+        let matching: Vec<&InstalledSkill> = installed
+            .iter()
+            .filter(|s| entry.selects(s, scope))
+            .collect();
         let missing = if entry.names.is_empty() {
             matching.is_empty()
         } else {
@@ -314,7 +334,9 @@ fn actions(
             .iter()
             .any(|s| targets.iter().any(|k| !s.enabled_for(*k)));
         if (missing || unlinked) && !targets.is_empty() {
-            let mut args = vec!["add".to_string(), entry.package(), "-g".into(), "-y".into()];
+            let mut args = vec!["add".to_string(), entry.package()];
+            args.extend(global_flag(scope));
+            args.push("-y".into());
             let names: Vec<&str> = if entry.names.is_empty() {
                 vec!["*"]
             } else {
@@ -333,15 +355,10 @@ fn actions(
                 .iter()
                 .filter(|k| !targets.contains(k) && skill.enabled_for(**k))
             {
-                out.push(vec![
-                    "remove".into(),
-                    "-s".into(),
-                    skill.name.clone(),
-                    "-g".into(),
-                    "-y".into(),
-                    "-a".into(),
-                    agent_id(*kind).into(),
-                ]);
+                let mut args = vec!["remove".to_string(), "-s".into(), skill.name.clone()];
+                args.extend(global_flag(scope));
+                args.extend(["-y".into(), "-a".into(), agent_id(*kind).into()]);
+                out.push(args);
             }
         }
     }
@@ -363,25 +380,37 @@ pub fn sync(
     enabled: &[HarnessKind],
     cwd: &Path,
     update: bool,
+    scope: SkillScope,
 ) -> Result<SyncOutcome, String> {
-    let (before, installed) = snapshot(bucket, enabled, cwd)?;
+    let (mut before, mut installed) = snapshot(bucket, enabled, cwd, scope)?;
+    let mut applied = Vec::new();
+    let mut ran = false;
+    // Fresh clone of a project: restore the committed lock first so versions stay reproducible.
+    if scope == SkillScope::Project
+        && !before.missing.is_empty()
+        && cwd.join("skills-lock.json").is_file()
+    {
+        skills::run_skills(&["install".to_string()], cwd)?;
+        applied.push("skills install".to_string());
+        ran = true;
+        (before, installed) = snapshot(bucket, enabled, cwd, scope)?;
+    }
     let mut calls: Vec<Vec<String>> = Vec::new();
     if update && !before.outdated.is_empty() {
         let mut args = vec!["update".to_string()];
         args.extend(before.outdated.iter().cloned());
-        args.extend(["-g".into(), "-y".into()]);
+        args.extend([scope_flag(scope).into(), "-y".into()]);
         calls.push(args);
     }
-    calls.extend(actions(bucket, &installed, enabled));
-    let mut applied = Vec::new();
+    calls.extend(actions(bucket, &installed, enabled, scope));
     for args in &calls {
         skills::run_skills(args, cwd)?;
         applied.push(format!("skills {}", args.join(" ")));
     }
-    let report = if calls.is_empty() {
+    let report = if calls.is_empty() && !ran {
         before
     } else {
-        check(bucket, enabled, cwd)?
+        check(bucket, enabled, cwd, scope)?
     };
     Ok(SyncOutcome { applied, report })
 }
@@ -434,14 +463,20 @@ mod tests {
             installed("z", "x/y", &["Claude Code"]),
         ];
         let outdated: BTreeSet<String> = ["a".to_string()].into();
-        let r = compare(&bucket, &skills, &BOTH, &outdated);
+        let r = compare(&bucket, &skills, &BOTH, &outdated, SkillScope::Global);
         assert_eq!(r.missing, ["o/r:b"]);
         assert_eq!(r.unlinked, ["a@grok"]);
         assert_eq!(r.extra_links, ["c@grok"]);
         assert_eq!(r.outdated, ["a"]);
         assert_eq!(r.unmanaged, ["z"]);
         assert!(r.is_drift());
-        let ok = compare(&Bucket::default(), &skills, &BOTH, &BTreeSet::new());
+        let ok = compare(
+            &Bucket::default(),
+            &skills,
+            &BOTH,
+            &BTreeSet::new(),
+            SkillScope::Global,
+        );
         assert!(
             !ok.is_drift(),
             "unmanaged skills are not drift unless strict"
@@ -450,7 +485,16 @@ mod tests {
             strict: true,
             ..Bucket::default()
         };
-        assert!(compare(&strict, &skills, &BOTH, &BTreeSet::new()).is_drift());
+        assert!(
+            compare(
+                &strict,
+                &skills,
+                &BOTH,
+                &BTreeSet::new(),
+                SkillScope::Global,
+            )
+            .is_drift()
+        );
     }
 
     #[test]
@@ -458,7 +502,7 @@ mod tests {
         let bucket = Bucket::parse("[[skills]]\nsource='o/r'\nref='abc123'\n").unwrap();
         let skills = vec![installed("a", "o/r", &["Claude Code", "Grok Build"])];
         let outdated: BTreeSet<String> = ["a".to_string()].into();
-        assert!(!compare(&bucket, &skills, &BOTH, &outdated).is_drift());
+        assert!(!compare(&bucket, &skills, &BOTH, &outdated, SkillScope::Global).is_drift());
     }
 
     #[test]
@@ -469,7 +513,7 @@ mod tests {
         )
         .unwrap();
         let skills = vec![installed("c", "p/q", &["Claude Code", "Grok Build"])];
-        let calls = actions(&bucket, &skills, &BOTH);
+        let calls = actions(&bucket, &skills, &BOTH, SkillScope::Global);
         assert_eq!(
             calls[0],
             [

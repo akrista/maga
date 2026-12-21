@@ -3805,6 +3805,7 @@ impl App {
                         description: Some(format!("Custom profile {name}")),
                         include: active_servers,
                         exclude: Vec::new(),
+                        ..Default::default()
                     },
                 );
                 self.loaded.config.active_profile = Some(name.clone());

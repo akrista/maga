@@ -379,7 +379,7 @@ fn parse_claude_server(obj: &Map<String, Value>) -> Option<McpServerConfig> {
     Some(server)
 }
 
-fn serialize_claude_server(server: &McpServerConfig) -> Value {
+pub(crate) fn serialize_claude_server(server: &McpServerConfig) -> Value {
     let mut obj = Map::new();
     match server.transport {
         Transport::Stdio => {

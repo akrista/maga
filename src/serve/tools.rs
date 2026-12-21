@@ -13,18 +13,21 @@ use serde_json::{Value, json};
 
 use super::{DispatchError, available_names, conflict_brief, reconcile_from_disk};
 use crate::domain::model::{HarnessKind, parse_dotenv_str};
+use crate::domain::project;
 use crate::domain::skills::{self, SkillScope};
 use crate::domain::skills_bucket;
 use crate::domain::storage::StoragePaths;
 
 /// Tools that change files or install software: only available with `MAGA_MCP_MUTATIONS=1`.
-pub const MUTATING: [&str; 6] = [
+pub const MUTATING: [&str; 8] = [
     "toggle_server",
     "sync",
     "set_server_harness",
     "install_skill",
     "set_skill_harness",
     "sync_skills_bucket",
+    "sync_project",
+    "init_project",
 ];
 
 pub fn is_mutating(name: &str) -> bool {
@@ -76,6 +79,11 @@ pub fn read_definitions() -> Vec<Value> {
         json!({
             "name": "check_skills_bucket",
             "description": "Compare the user's skills bucket (skills.toml: the skills every harness should have) with what is installed: missing, not linked for a harness, linked where not wanted, outdated upstream and unmanaged skills. Read-only; checking upstream contacts GitHub through the skills CLI.",
+            "inputSchema": { "type": "object", "properties": {} },
+        }),
+        json!({
+            "name": "check_project",
+            "description": "Compare the project in the server's working directory (.maga/project.toml, found by walking up to the git root) with reality: harness project MCP files (missing/changed/stale servers), project skills (missing, not linked, outdated) and whether generated MCP files are git-ignored. Read-only; checking upstream contacts GitHub through the skills CLI.",
             "inputSchema": { "type": "object", "properties": {} },
         }),
     ]
@@ -132,6 +140,27 @@ pub fn write_definitions() -> Vec<Value> {
                 },
             },
         }),
+        json!({
+            "name": "sync_project",
+            "description": "Make the project in the server's working directory match .maga/project.toml: write each harness's project-level MCP file (references only, never secret values; entries maga does not own are kept), git-ignore those files, and install/link project skills through the skills CLI (refreshing skills-lock.json). With update=true, first moves unpinned project skills to their newest upstream commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "update": { "type": "boolean", "description": "Also update outdated unpinned skills. Defaults to false." },
+                },
+            },
+        }),
+        json!({
+            "name": "init_project",
+            "description": "Create .maga/project.toml in the git root of the server's working directory from the project's installed skills and existing MCP files. Fails if it already exists unless force=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "profile": { "type": "string", "description": "Base the project on this profile from profiles.toml." },
+                    "force": { "type": "boolean", "description": "Overwrite an existing project.toml. Defaults to false." },
+                },
+            },
+        }),
     ]
 }
 
@@ -147,6 +176,9 @@ pub fn call(
         "list_secrets" => list_secrets(paths),
         "list_skills" => list_skills(),
         "check_skills_bucket" => check_skills_bucket(paths),
+        "check_project" => check_project(paths),
+        "sync_project" => sync_project(args, paths),
+        "init_project" => init_project(args, paths),
         "sync_skills_bucket" => sync_skills_bucket(args, paths),
         "search_skills" => search_skills(args),
         "set_server_harness" => set_server_harness(args, paths),
@@ -378,19 +410,98 @@ fn bucket_inputs(
 
 fn check_skills_bucket(paths: &StoragePaths) -> Result<Value, DispatchError> {
     let (bucket, enabled) = bucket_inputs(paths)?;
-    let report =
-        skills_bucket::check(&bucket, &enabled, &working_dir()).map_err(DispatchError::Tool)?;
+    let report = skills_bucket::check(&bucket, &enabled, &working_dir(), SkillScope::Global)
+        .map_err(DispatchError::Tool)?;
     Ok(report_json(&report))
 }
 
 fn sync_skills_bucket(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
     let update = args.get("update").and_then(Value::as_bool).unwrap_or(false);
     let (bucket, enabled) = bucket_inputs(paths)?;
-    let outcome = skills_bucket::sync(&bucket, &enabled, &working_dir(), update)
-        .map_err(DispatchError::Tool)?;
+    let outcome = skills_bucket::sync(
+        &bucket,
+        &enabled,
+        &working_dir(),
+        update,
+        SkillScope::Global,
+    )
+    .map_err(DispatchError::Tool)?;
     let mut result = report_json(&outcome.report);
     result["applied"] = json!(outcome.applied);
     Ok(result)
+}
+
+fn project_report_json(report: &project::ProjectReport) -> Value {
+    json!({
+        "in_sync": !report.is_drift(),
+        "mcp": report.mcp,
+        "not_ignored": report.not_ignored,
+        "notes": report.notes,
+        "skills": report_json(&report.skills),
+    })
+}
+
+/// Runs `f` with the project of the working directory and the global inputs it resolves against.
+fn with_project<R>(
+    paths: &StoragePaths,
+    need_project: bool,
+    f: impl FnOnce(
+        &std::path::Path,
+        Option<&project::ProjectConfig>,
+        &project::Inputs,
+    ) -> Result<R, String>,
+) -> Result<R, DispatchError> {
+    let loaded = crate::domain::storage::LoadedConfigs::load(paths).map_err(DispatchError::Tool)?;
+    let exe = std::env::current_exe()
+        .map_err(|e| DispatchError::Tool(format!("cannot resolve the maga binary: {e}")))?
+        .to_string_lossy()
+        .into_owned();
+    let enabled = loaded.config.tools.enabled_harnesses();
+    let inputs = project::Inputs {
+        registry: &loaded.mcp.mcps,
+        profiles: &loaded.profiles,
+        enabled: &enabled,
+        exe: &exe,
+    };
+    let cwd = working_dir();
+    if !need_project {
+        return f(&project::init_root(&cwd), None, &inputs).map_err(DispatchError::Tool);
+    }
+    let root = project::find_root(&cwd).ok_or_else(|| {
+        DispatchError::Tool(format!(
+            "no {} found from {} up to the git root (use init_project)",
+            project::PROJECT_FILE,
+            cwd.display()
+        ))
+    })?;
+    let config = project::ProjectConfig::load(&root).map_err(DispatchError::Tool)?;
+    f(&root, Some(&config), &inputs).map_err(DispatchError::Tool)
+}
+
+fn check_project(paths: &StoragePaths) -> Result<Value, DispatchError> {
+    with_project(paths, true, |root, config, inputs| {
+        let report = project::check(root, config.expect("project loaded"), inputs)?;
+        Ok(project_report_json(&report))
+    })
+}
+
+fn sync_project(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let update = args.get("update").and_then(Value::as_bool).unwrap_or(false);
+    with_project(paths, true, |root, config, inputs| {
+        let outcome = project::sync(root, config.expect("project loaded"), inputs, update)?;
+        let mut result = project_report_json(&outcome.report);
+        result["applied"] = json!(outcome.applied);
+        Ok(result)
+    })
+}
+
+fn init_project(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let profile = args.get("profile").and_then(Value::as_str);
+    with_project(paths, false, |root, _, inputs| {
+        let out = project::init(root, inputs, profile, force)?;
+        Ok(json!({ "created": out.path.display().to_string(), "notes": out.notes }))
+    })
 }
 
 fn search_skills(args: &Value) -> Result<Value, DispatchError> {
@@ -643,6 +754,7 @@ mod tests {
             "list_skills",
             "search_skills",
             "check_skills_bucket",
+            "check_project",
         ] {
             assert!(read_only.contains(&name.to_string()), "{name}");
         }

@@ -117,11 +117,45 @@ enum Command {
         #[command(subcommand)]
         action: SkillsAction,
     },
+    /// Project scope (`.maga/project.toml`, committed): the skills and the globally registered MCP
+    /// servers this repository uses. Writes each harness's project-level MCP file (references
+    /// only, git-ignored) and installs project skills through the `skills` CLI.
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
     /// Launch an MCP server from the registry with its secrets resolved. Stdio servers run with
     /// passthrough; remote (HTTP) servers are bridged to stdio (Streamable HTTP, JSON or SSE).
     Exec {
         /// Server name as listed in mcp.toml.
         server: String,
+    },
+}
+
+/// `maga project` actions. Exit codes: 0 converged, 1 drift, 3 error.
+#[derive(Debug, Clone, Subcommand)]
+enum ProjectAction {
+    /// Create `.maga/project.toml` from the project's installed skills and MCP files.
+    Init {
+        /// Base the project on a named set from profiles.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Overwrite an existing project.toml.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Report drift between project.toml and the project's MCP files, skills and .gitignore
+    /// without writing anything.
+    Check,
+    /// Write the project's MCP files, git-ignore them and install/link the project skills
+    /// (refreshing skills-lock.json). Never removes entries or skills maga does not own.
+    Sync {
+        /// Same as `maga project check`.
+        #[arg(long)]
+        check: bool,
+        /// First move unpinned project skills to their newest upstream commit.
+        #[arg(long)]
+        update: bool,
     },
 }
 
@@ -176,7 +210,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
     let mut exec_server = None;
     let mut skills_action = None;
+    let mut project_action = None;
     match cli.command.take() {
+        Some(Command::Project { action }) => project_action = Some(action),
         Some(Command::Exec { server }) => exec_server = Some(server),
         Some(Command::Skills { action }) => skills_action = Some(action),
         Some(Command::Update) => cli.update = true,
@@ -287,6 +323,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(action) = skills_action {
         std::process::exit(run_skills_command(&paths, action));
+    }
+
+    if let Some(action) = project_action {
+        std::process::exit(run_project_command(&paths, action));
     }
 
     // `maga exec`: stdout belongs to the launched server, so errors go to stderr only.
@@ -571,8 +611,97 @@ fn print_exec_warnings(loaded: &LoadedConfigs, paths: &StoragePaths) {
     }
 }
 
+/// `maga project ...`: runs against the project containing the current directory.
+fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
+    use crate::domain::project;
+    let fail = |e: String| {
+        eprintln!("\x1b[1;31m✗ maga project:\x1b[0m {e}");
+        3
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let loaded = match LoadedConfigs::load(paths) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => return fail(format!("cannot resolve the maga binary: {e}")),
+    };
+    let enabled = loaded.config.tools.enabled_harnesses();
+    let inputs = project::Inputs {
+        registry: &loaded.mcp.mcps,
+        profiles: &loaded.profiles,
+        enabled: &enabled,
+        exe: &exe,
+    };
+    if let ProjectAction::Init { profile, force } = &action {
+        let root = project::init_root(&cwd);
+        return match project::init(&root, &inputs, profile.as_deref(), *force) {
+            Ok(out) => {
+                println!("\x1b[1;32m✓\x1b[0m Created {}", out.path.display());
+                for note in &out.notes {
+                    println!("\x1b[1;33m!\x1b[0m {note}");
+                }
+                println!("  Review it, then run `maga project sync`.");
+                0
+            }
+            Err(e) => fail(e),
+        };
+    }
+    let Some(root) = project::find_root(&cwd) else {
+        return fail(format!(
+            "no {} found from {} up to the git root (run `maga project init`)",
+            project::PROJECT_FILE,
+            cwd.display()
+        ));
+    };
+    let config = match project::ProjectConfig::load(&root) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let show = |report: &project::ProjectReport| {
+        for line in report.lines() {
+            println!("{line}");
+        }
+        if report.is_drift() { 1 } else { 0 }
+    };
+    match action {
+        ProjectAction::Check | ProjectAction::Sync { check: true, .. } => {
+            match project::check(&root, &config, &inputs) {
+                Ok(report) if !report.is_drift() => {
+                    println!("\x1b[1;32m✓\x1b[0m Project matches project.toml.");
+                    show(&report)
+                }
+                Ok(report) => {
+                    println!("\x1b[1;33m!\x1b[0m Project drifts from project.toml:");
+                    show(&report)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ProjectAction::Sync { update, .. } => {
+            match project::sync(&root, &config, &inputs, update) {
+                Ok(out) => {
+                    for line in &out.applied {
+                        println!("  {line}");
+                    }
+                    if out.report.is_drift() {
+                        println!("\x1b[1;33m!\x1b[0m Still drifting after sync:");
+                    } else {
+                        println!("\x1b[1;32m✓\x1b[0m Project matches project.toml.");
+                    }
+                    show(&out.report)
+                }
+                Err(e) => fail(e),
+            }
+        }
+        ProjectAction::Init { .. } => unreachable!("handled above"),
+    }
+}
+
 /// `maga skills ...`: runs against the bucket and returns the process exit code.
 fn run_skills_command(paths: &StoragePaths, action: SkillsAction) -> i32 {
+    use crate::domain::skills::SkillScope;
     use crate::domain::skills_bucket::{self as bucket, Report};
     let fail = |e: String| {
         eprintln!("\x1b[1;31m✗ maga skills:\x1b[0m {e}");
@@ -599,7 +728,7 @@ fn run_skills_command(paths: &StoragePaths, action: SkillsAction) -> i32 {
         if report.is_drift() { 1 } else { 0 }
     };
     if check_only {
-        return match bucket::check(&wanted, &enabled, &cwd) {
+        return match bucket::check(&wanted, &enabled, &cwd, SkillScope::Global) {
             Ok(report) if !report.is_drift() => {
                 println!("\x1b[1;32m✓\x1b[0m Skills match skills.toml.");
                 show(&report)
@@ -611,7 +740,7 @@ fn run_skills_command(paths: &StoragePaths, action: SkillsAction) -> i32 {
             Err(e) => fail(e),
         };
     }
-    match bucket::sync(&wanted, &enabled, &cwd, update) {
+    match bucket::sync(&wanted, &enabled, &cwd, update, SkillScope::Global) {
         Ok(outcome) => {
             for call in &outcome.applied {
                 println!("  ran: {call}");

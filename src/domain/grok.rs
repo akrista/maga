@@ -148,7 +148,7 @@ fn parse_grok_server(obj: &Table) -> Option<McpServerConfig> {
     Some(server)
 }
 
-fn serialize_grok_server(server: &McpServerConfig, existing: Option<&Table>) -> Value {
+pub(crate) fn serialize_grok_server(server: &McpServerConfig, existing: Option<&Table>) -> Value {
     let mut obj = existing.cloned().unwrap_or_default();
     for key in [
         "command",

@@ -180,12 +180,15 @@ fn full_session_with_mutations() {
             "list_skills",
             "search_skills",
             "check_skills_bucket",
+            "check_project",
             "toggle_server",
             "sync",
             "set_server_harness",
             "install_skill",
             "set_skill_harness",
-            "sync_skills_bucket"
+            "sync_skills_bucket",
+            "sync_project",
+            "init_project"
         ]
     );
 
@@ -327,7 +330,8 @@ fn read_only_session() {
             "list_secrets",
             "list_skills",
             "search_skills",
-            "check_skills_bucket"
+            "check_skills_bucket",
+            "check_project"
         ]
     );
 

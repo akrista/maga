@@ -148,7 +148,7 @@ fn parse_copilot_server(obj: &Map<String, Value>) -> Option<McpServerConfig> {
     Some(server)
 }
 
-fn serialize_copilot_server(
+pub(crate) fn serialize_copilot_server(
     server: &McpServerConfig,
     existing: Option<&Map<String, Value>>,
 ) -> Value {

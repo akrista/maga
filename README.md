@@ -134,6 +134,48 @@ maga skills update             # same as `sync --update`
 - Everything goes through `bunx skills` / `npx -y skills` (override with `MAGA_SKILLS_CMD`); without bun or Node, maga exits 3 with a clear message. Global scope only.
 - MCP: `check_skills_bucket` (read) and `sync_skills_bucket` (needs `MAGA_MCP_MUTATIONS=1`; optional `update`). Override the file with `--skills-config`.
 
+### Project scope (`.maga/project.toml`)
+
+Everything above is global. Run `maga project ...` inside a repository (any subfolder, up to the git root) to declare what *that project* uses. Commit `.maga/project.toml` and `skills-lock.json`; maga git-ignores the generated MCP files.
+
+```toml
+profile = "work"                # optional: a reusable set from profiles.toml
+
+[mcps]
+include = ["context7", "db-*"]  # names or globs from the global registry (mcp.toml)
+exclude = ["spotify"]
+
+[harnesses]
+grok = false                    # opt a harness out of this project (MCP files and skills)
+
+[[skills]]                      # same shape as skills.toml
+source = "owner/repo"
+names = ["a-skill"]
+ref = "v1.2"                    # pinned entries never update
+```
+
+`profiles.toml` profiles are now reusable sets: `mcps = [...]` (alias of the older `include`, which keeps working), `exclude`, and `skills = ["owner/repo", "owner/repo@skill", "owner/repo#ref"]`. A project entry for the same skill source replaces the profile's. A profile with no `mcps`/`include` adds no servers to a project.
+
+```bash
+maga project init [--profile NAME]   # scaffold project.toml from the project's installed skills and MCP files
+maga project check                   # drift report, read-only; exit 0 converged, 1 drift, 3 error
+maga project sync [--update]         # write MCP files, git-ignore them, install/link skills (`sync --check` = `check`)
+```
+
+| Harness | Project MCP file written | Confidence |
+| :--- | :--- | :--- |
+| **Claude Code** | `.mcp.json` (`mcpServers`; Claude asks once to approve each server) | high, [docs](https://code.claude.com/docs/en/mcp) |
+| **GitHub Copilot CLI** | `.github/mcp.json` (`mcpServers`; also reads `.mcp.json`; ignores `.vscode/mcp.json`) | high, [docs](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) |
+| **Antigravity** | `.agents/mcp_config.json` (`mcpServers`) | medium: older docs show other paths, [docs](https://antigravity.google/docs/ide-mcp) |
+| **OpenCode** | `opencode.json` (`mcp.<name>`, or `mcp.servers.<name>` if the file already uses it) | medium: the schema changed between versions, [docs](https://opencode.ai/docs/mcp-servers/) |
+| **Grok** | `.grok/config.toml` (`[mcp_servers.<name>]`) | high, [docs](https://docs.x.ai/build/features/mcp-servers) |
+
+- **Never a secret value**: a server that references `${VAR}` is always written as a `maga exec <name>` stub (regardless of `secrets_via_exec`), because these files live in a repository. A server holding a literal secret in `mcp.toml` is refused.
+- **Ownership**: servers named by the project are (re)written, keeping any extra keys you added. Entries maga does not own are never touched; an unwanted entry is removed only if it is a `maga exec` stub or identical to what maga writes for a registry server. Files are never deleted. Harnesses disabled in `settings.toml` are skipped. A generated file already tracked by git is left out of `.gitignore` (maga says so).
+- **Skills** use the `skills` CLI project scope (no `-g`), run in the project root, so `skills-lock.json` is created and refreshed there. On a fresh clone with a lock file, `skills install` restores the locked versions first. Skills outside `project.toml` are never removed.
+- Project config adds servers on top of your global ones; it does not hide a global server (Claude Code: use its per-project disable).
+- MCP: `check_project` (read), `sync_project` and `init_project` (need `MAGA_MCP_MUTATIONS=1`).
+
 ### Secret delivery (per harness)
 
 `~/.config/maga/.env.local` is the only place `maga` keeps secret values. When syncing, `${VAR}` references in `mcp.toml` are delivered like this (documentation checked 2026-11-27):

@@ -1,0 +1,880 @@
+//! Project scope: a committed `.maga/project.toml` declares which skills a repository needs
+//! (installed through the `skills` CLI's project scope, which owns `skills-lock.json`) and which
+//! of the globally registered MCP servers it uses (written to each harness's project-level
+//! config). Nothing here reads or writes the user's global harness configs.
+//!
+//! ```toml
+//! profile = "work"                 # optional: a set from profiles.toml (`mcps`, `skills`)
+//!
+//! [mcps]
+//! include = ["context7", "db-*"]   # names or globs from the global registry (mcp.toml)
+//! exclude = ["spotify"]
+//!
+//! [harnesses]
+//! grok = false                     # opt a harness out of this project
+//!
+//! [[skills]]                       # same shape as the global skills.toml entries
+//! source = "owner/repo"
+//! names = ["a-skill"]
+//! ref = "v1.2"
+//! ```
+//!
+//! Generated MCP files contain references only: a server that references `${VAR}` secrets is
+//! always written as a `maga exec <name>` stub (regardless of `secrets_via_exec`), because project
+//! files sit inside a repository. They are added to the project's `.gitignore`; `project.toml`
+//! and `skills-lock.json` are meant to be committed.
+
+use crate::domain::model::{
+    HarnessKind, McpServerConfig, ProfilesConfig, normalize_mcp_server_name, pattern_matches,
+};
+use crate::domain::secrets::{exec_stub, is_exec_stub_value, uses_exec};
+use crate::domain::skills::{self, SkillScope};
+use crate::domain::skills_bucket::{self, Bucket, BucketEntry, Report, parse_harness};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const PROJECT_FILE: &str = ".maga/project.toml";
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub mcps: ProjectMcps,
+    /// `harness key -> false` opts that harness out of this project (MCP files and skills).
+    #[serde(default)]
+    pub harnesses: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub skills: Vec<BucketEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMcps {
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl ProjectConfig {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let cfg: Self = toml::from_str(text).map_err(|e| format!("Invalid project.toml: {e}"))?;
+        for key in cfg.harnesses.keys() {
+            if parse_harness(key).is_none() {
+                return Err(format!(
+                    "project.toml: unknown harness '{key}' in [harnesses]"
+                ));
+            }
+        }
+        for entry in &cfg.skills {
+            entry
+                .validate()
+                .map_err(|e| e.replace("skills.toml", "project.toml"))?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let file = root.join(PROJECT_FILE);
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+        Self::parse(&text)
+    }
+}
+
+/// Nearest ancestor of `cwd` (up to and including the git root) holding `.maga/project.toml`.
+pub fn find_root(cwd: &Path) -> Option<PathBuf> {
+    for dir in cwd.ancestors() {
+        if dir.join(PROJECT_FILE).is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if dir.join(".git").exists() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Where `maga project init` puts the file: the git root, else `cwd`.
+pub fn init_root(cwd: &Path) -> PathBuf {
+    cwd.ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(cwd)
+        .to_path_buf()
+}
+
+/// What project resolution needs from the global configuration.
+pub struct Inputs<'a> {
+    pub registry: &'a BTreeMap<String, McpServerConfig>,
+    pub profiles: &'a ProfilesConfig,
+    /// Harnesses the user opted into (`settings.toml`).
+    pub enabled: &'a [HarnessKind],
+    /// The `maga` binary written into `maga exec` stubs.
+    pub exe: &'a str,
+}
+
+/// `owner/repo[@skill][#ref]` as used by profile `skills` lists.
+fn parse_skill_spec(spec: &str) -> Result<BucketEntry, String> {
+    let (rest, git_ref) = match spec.split_once('#') {
+        Some((r, g)) => (r, Some(g.to_string())),
+        None => (spec, None),
+    };
+    let (source, names) = match rest.split_once('@') {
+        Some((s, n)) => (s.to_string(), vec![n.to_string()]),
+        None => (rest.to_string(), Vec::new()),
+    };
+    let entry = BucketEntry {
+        source,
+        names,
+        git_ref,
+        harnesses: None,
+    };
+    entry
+        .validate()
+        .map_err(|e| format!("profile skill '{spec}': {e}"))?;
+    Ok(entry)
+}
+
+/// The project after applying its profile, includes/excludes and harness opt-outs.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub skills: Bucket,
+    /// Registry servers the project uses.
+    pub servers: BTreeSet<String>,
+    /// Enabled harnesses minus the project's opt-outs.
+    pub harnesses: Vec<HarnessKind>,
+}
+
+pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, String> {
+    let harnesses: Vec<HarnessKind> = inputs
+        .enabled
+        .iter()
+        .copied()
+        .filter(|h| project.harnesses.get(h.key()).copied().unwrap_or(true))
+        .collect();
+    let profile = match project.profile.as_deref() {
+        Some(name) => Some(inputs.profiles.profiles.get(name).ok_or_else(|| {
+            format!("project.toml: profile '{name}' is not defined in profiles.toml")
+        })?),
+        None => None,
+    };
+
+    let mut servers = BTreeSet::new();
+    if let Some(p) = profile.filter(|p| p.selects_servers()) {
+        servers.extend(
+            inputs
+                .registry
+                .keys()
+                .filter(|n| p.matches_server(n))
+                .cloned(),
+        );
+    }
+    for pattern in &project.mcps.include {
+        let hits: Vec<&String> = inputs
+            .registry
+            .keys()
+            .filter(|n| pattern_matches(pattern, n))
+            .collect();
+        if hits.is_empty() && !pattern.contains('*') {
+            return Err(format!(
+                "project.toml: MCP server '{pattern}' is not in the global registry (mcp.toml)"
+            ));
+        }
+        servers.extend(hits.into_iter().cloned());
+    }
+    servers.retain(|n| {
+        inputs.registry[n].enabled && !project.mcps.exclude.iter().any(|p| pattern_matches(p, n))
+    });
+
+    let mut entries = project.skills.clone();
+    for spec in profile.iter().flat_map(|p| &p.skills) {
+        let entry = parse_skill_spec(spec)?;
+        // A project entry for the same source replaces the profile's.
+        if !project.skills.iter().any(|e| e.source == entry.source) {
+            entries.push(entry);
+        }
+    }
+    Ok(Resolved {
+        skills: Bucket {
+            strict: false,
+            entries,
+        },
+        servers,
+        harnesses,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-harness project-level MCP files
+// ---------------------------------------------------------------------------------------------
+
+/// Project-level MCP config of a harness: file relative to the project root and its format.
+/// Locations come from each harness's official docs (see README, "Project scope").
+pub fn project_file(kind: HarnessKind) -> (&'static str, bool) {
+    match kind {
+        HarnessKind::Claude => (".mcp.json", false),
+        HarnessKind::Copilot => (".github/mcp.json", false),
+        HarnessKind::Antigravity => (".agents/mcp_config.json", false),
+        HarnessKind::OpenCode => ("opencode.json", false),
+        HarnessKind::Grok => (".grok/config.toml", true),
+    }
+}
+
+/// Keys maga owns inside a server entry; anything else the user added is preserved.
+const MANAGED_KEYS: [&str; 10] = [
+    "type",
+    "command",
+    "args",
+    "env",
+    "environment",
+    "url",
+    "serverUrl",
+    "headers",
+    "disabled",
+    "enabled",
+];
+
+fn merge_entry(existing: Option<&Value>, desired: &Value) -> Value {
+    let mut obj = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in MANAGED_KEYS.into_iter().chain(["transport"]) {
+        obj.remove(key);
+    }
+    if let Some(d) = desired.as_object() {
+        obj.extend(d.clone());
+    }
+    Value::Object(obj)
+}
+
+/// One server rendered for one harness: references only, never a secret value.
+fn render(
+    kind: HarnessKind,
+    name: &str,
+    server: &McpServerConfig,
+    exe: &str,
+) -> Result<Value, String> {
+    if server.has_literal_secrets() {
+        return Err(format!(
+            "server '{name}' holds a literal secret in mcp.toml; refusing to write it into a project file (run maga once to externalize it)"
+        ));
+    }
+    let base = server.for_harness_export(cfg!(windows));
+    let mut out = if uses_exec(&base) {
+        exec_stub(name, exe)
+    } else {
+        base
+    };
+    out.enabled = true;
+    Ok(match kind {
+        HarnessKind::Claude => crate::domain::claude::serialize_claude_server(&out),
+        HarnessKind::Antigravity => crate::domain::agy::serialize_agy_server(&out),
+        HarnessKind::Copilot => crate::domain::copilot::serialize_copilot_server(&out, None),
+        HarnessKind::OpenCode => crate::domain::opencode::serialize_opencode_server(&out, None),
+        HarnessKind::Grok => {
+            serde_json::to_value(crate::domain::grok::serialize_grok_server(&out, None))
+                .map_err(|e| e.to_string())?
+        }
+    })
+}
+
+/// Location of the server map inside a harness file. OpenCode accepts both `mcp.<name>` and the
+/// newer `mcp.servers.<name>`; an existing file keeps the form it already uses.
+fn servers_path(kind: HarnessKind, root: &Map<String, Value>) -> Vec<&'static str> {
+    match kind {
+        HarnessKind::Grok => vec!["mcp_servers"],
+        HarnessKind::OpenCode => {
+            let nested = root
+                .get("mcp")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.len() == 1 && m.get("servers").is_some_and(Value::is_object));
+            if nested {
+                vec!["mcp", "servers"]
+            } else {
+                vec!["mcp"]
+            }
+        }
+        _ => vec!["mcpServers"],
+    }
+}
+
+fn servers_ref<'a>(root: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Map<String, Value>> {
+    let mut cur = root;
+    for key in path {
+        cur = cur.get(*key)?.as_object()?;
+    }
+    Some(cur)
+}
+
+fn servers_mut<'a>(
+    root: &'a mut Map<String, Value>,
+    path: &[&str],
+) -> Result<&'a mut Map<String, Value>, String> {
+    let mut cur = root;
+    for key in path {
+        let slot = cur
+            .entry((*key).to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        cur = slot
+            .as_object_mut()
+            .ok_or_else(|| format!("'{key}' is not an object"))?;
+    }
+    Ok(cur)
+}
+
+fn read_root(path: &Path, toml_format: bool) -> Result<Map<String, Value>, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(Map::new());
+    };
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let bad = |e: String| format!("Cannot parse {}: {e} (fix or remove it)", path.display());
+    let value: Value = if toml_format {
+        let table: toml::Table = toml::from_str(&text).map_err(|e| bad(e.to_string()))?;
+        serde_json::to_value(table).map_err(|e| bad(e.to_string()))?
+    } else {
+        serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?
+    };
+    match value {
+        Value::Object(map) => Ok(map),
+        _ => Err(bad("expected an object".into())),
+    }
+}
+
+fn write_root(path: &Path, toml_format: bool, root: &Map<String, Value>) -> Result<(), String> {
+    let text = if toml_format {
+        let table = toml::Table::try_from(root).map_err(|e| e.to_string())?;
+        toml::to_string_pretty(&table).map_err(|e| e.to_string())?
+    } else {
+        let mut json = serde_json::to_string_pretty(root).map_err(|e| e.to_string())?;
+        json.push('\n');
+        json
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+/// What one harness's project file needs.
+#[derive(Debug, Clone)]
+struct FilePlan {
+    kind: HarnessKind,
+    path: PathBuf,
+    rel: &'static str,
+    toml_format: bool,
+    missing: Vec<String>,
+    changed: Vec<String>,
+    /// Entries maga wrote earlier (or an identical `maga exec` stub) that are no longer wanted.
+    stale: Vec<String>,
+    root: Map<String, Value>,
+    desired: BTreeMap<String, Value>,
+}
+
+impl FilePlan {
+    fn dirty(&self) -> bool {
+        !(self.missing.is_empty() && self.changed.is_empty() && self.stale.is_empty())
+    }
+
+    fn line(&self) -> String {
+        let mut parts = Vec::new();
+        for (label, names) in [
+            ("missing", &self.missing),
+            ("changed", &self.changed),
+            ("stale", &self.stale),
+        ] {
+            if !names.is_empty() {
+                parts.push(format!("{label} {}", names.join(", ")));
+            }
+        }
+        format!("{} ({}): {}", self.kind.key(), self.rel, parts.join("; "))
+    }
+
+    fn apply(&self) -> Result<(), String> {
+        let mut root = self.root.clone();
+        let path = servers_path(self.kind, &root);
+        let map = servers_mut(&mut root, &path)?;
+        for name in self.missing.iter().chain(&self.changed) {
+            let merged = merge_entry(map.get(name), &self.desired[name]);
+            map.insert(name.clone(), merged);
+        }
+        for name in &self.stale {
+            map.remove(name);
+        }
+        if self.kind == HarnessKind::OpenCode && !root.contains_key("$schema") {
+            root.insert(
+                "$schema".into(),
+                Value::String("https://opencode.ai/config.json".into()),
+            );
+        }
+        write_root(&self.path, self.toml_format, &root)
+    }
+}
+
+fn plan_files(root: &Path, resolved: &Resolved, inputs: &Inputs) -> Result<Vec<FilePlan>, String> {
+    let mut plans = Vec::new();
+    for &kind in &resolved.harnesses {
+        let (rel, toml_format) = project_file(kind);
+        let path = root.join(rel);
+        let mut desired = BTreeMap::new();
+        for name in &resolved.servers {
+            let server = &inputs.registry[name];
+            if server.enabled_for_harness(kind) {
+                let key = normalize_mcp_server_name(name);
+                desired.insert(key.clone(), render(kind, &key, server, inputs.exe)?);
+            }
+        }
+        let file_root = read_root(&path, toml_format)?;
+        if desired.is_empty() && !path.exists() {
+            continue;
+        }
+        let existing = servers_ref(&file_root, &servers_path(kind, &file_root))
+            .cloned()
+            .unwrap_or_default();
+        let mut plan = FilePlan {
+            kind,
+            path,
+            rel,
+            toml_format,
+            missing: Vec::new(),
+            changed: Vec::new(),
+            stale: Vec::new(),
+            root: file_root,
+            desired,
+        };
+        for (name, want) in &plan.desired {
+            match existing.get(name) {
+                None => plan.missing.push(name.clone()),
+                Some(cur) if merge_entry(Some(cur), want) != *cur => {
+                    plan.changed.push(name.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        for (name, cur) in &existing {
+            if plan.desired.contains_key(name) {
+                continue;
+            }
+            // Only what maga itself would have written: a stub, or a registry server verbatim.
+            let renders_same = inputs.registry.get(name).is_some_and(|s| {
+                render(kind, name, s, inputs.exe).is_ok_and(|r| merge_entry(Some(cur), &r) == *cur)
+            });
+            if is_exec_stub_value(cur, name) || renders_same {
+                plan.stale.push(name.clone());
+            }
+        }
+        plans.push(plan);
+    }
+    Ok(plans)
+}
+
+// ---------------------------------------------------------------------------------------------
+// .gitignore
+// ---------------------------------------------------------------------------------------------
+
+fn git(root: &Path, args: &[&str]) -> Option<std::process::ExitStatus> {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+}
+
+/// `Some(true)` = needs an ignore line, `Some(false)` = already ignored, `None` = not
+/// applicable (no git repository, or the file is tracked and so is the user's to keep).
+fn needs_ignore(root: &Path, rel: &str) -> Option<bool> {
+    if git(root, &["rev-parse", "--git-dir"])?.success() {
+        if git(root, &["ls-files", "--error-unmatch", "--", rel])?.success() {
+            return None;
+        }
+        return Some(git(root, &["check-ignore", "-q", "--", rel])?.code() != Some(0));
+    }
+    None
+}
+
+fn tracked(root: &Path, rel: &str) -> bool {
+    git(root, &["ls-files", "--error-unmatch", "--", rel]).is_some_and(|s| s.success())
+}
+
+fn add_to_gitignore(root: &Path, rels: &[&str]) -> Result<(), String> {
+    let file = root.join(".gitignore");
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("# maga: generated MCP configs (references only, never committed)\n");
+    for rel in rels {
+        text.push_str(&format!("/{rel}\n"));
+    }
+    std::fs::write(&file, text).map_err(|e| format!("Cannot write {}: {e}", file.display()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// check / sync
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProjectReport {
+    pub skills: Report,
+    /// One line per harness file that differs from the project's MCP selection.
+    pub mcp: Vec<String>,
+    /// Generated MCP files that exist but are not git-ignored.
+    pub not_ignored: Vec<String>,
+    /// Not drift: things the user should know (e.g. a generated file is tracked by git).
+    pub notes: Vec<String>,
+}
+
+impl ProjectReport {
+    pub fn is_drift(&self) -> bool {
+        self.skills.is_drift() || !self.mcp.is_empty() || !self.not_ignored.is_empty()
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = self.skills.lines();
+        out.extend(self.mcp.iter().map(|l| format!("  mcp {l}")));
+        if !self.not_ignored.is_empty() {
+            out.push(format!(
+                "  not in .gitignore: {}",
+                self.not_ignored.join(", ")
+            ));
+        }
+        out.extend(self.notes.iter().map(|n| format!("  note: {n}")));
+        out
+    }
+}
+
+fn files_after(plans: &[FilePlan]) -> Vec<&'static str> {
+    plans
+        .iter()
+        .filter(|p| p.path.exists() || p.dirty())
+        .map(|p| p.rel)
+        .collect()
+}
+
+fn mcp_report(root: &Path, plans: &[FilePlan]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mcp = plans
+        .iter()
+        .filter(|p| p.dirty())
+        .map(FilePlan::line)
+        .collect();
+    let mut not_ignored = Vec::new();
+    let mut notes = Vec::new();
+    for rel in files_after(plans) {
+        // A file that will be created counts as not ignored until sync adds it.
+        match needs_ignore(root, rel) {
+            Some(true) => not_ignored.push(rel.to_string()),
+            None if tracked(root, rel) => {
+                notes.push(format!(
+                    "{rel} is tracked by git, so it is left out of .gitignore"
+                ));
+            }
+            _ => {}
+        }
+    }
+    (mcp, not_ignored, notes)
+}
+
+fn skills_report(root: &Path, resolved: &Resolved) -> Result<Report, String> {
+    if resolved.skills.entries.is_empty() {
+        return Ok(Report::default());
+    }
+    skills_bucket::check(
+        &resolved.skills,
+        &resolved.harnesses,
+        root,
+        SkillScope::Project,
+    )
+}
+
+pub fn check(
+    root: &Path,
+    project: &ProjectConfig,
+    inputs: &Inputs,
+) -> Result<ProjectReport, String> {
+    let resolved = resolve(project, inputs)?;
+    let plans = plan_files(root, &resolved, inputs)?;
+    let (mcp, not_ignored, notes) = mcp_report(root, &plans);
+    Ok(ProjectReport {
+        skills: skills_report(root, &resolved)?,
+        mcp,
+        not_ignored,
+        notes,
+    })
+}
+
+#[derive(Debug)]
+pub struct ProjectOutcome {
+    /// Human-readable actions taken (files written, `skills` calls).
+    pub applied: Vec<String>,
+    pub report: ProjectReport,
+}
+
+/// Writes the project MCP files, ignores them in git and makes the project skills match.
+pub fn sync(
+    root: &Path,
+    project: &ProjectConfig,
+    inputs: &Inputs,
+    update: bool,
+) -> Result<ProjectOutcome, String> {
+    let resolved = resolve(project, inputs)?;
+    let plans = plan_files(root, &resolved, inputs)?;
+    let mut applied = Vec::new();
+    for plan in plans.iter().filter(|p| p.dirty()) {
+        plan.apply()?;
+        applied.push(format!("wrote {}", plan.line()));
+    }
+    let to_ignore: Vec<&str> = files_after(&plans)
+        .into_iter()
+        .filter(|rel| needs_ignore(root, rel) == Some(true))
+        .collect();
+    if !to_ignore.is_empty() {
+        add_to_gitignore(root, &to_ignore)?;
+        applied.push(format!("added to .gitignore: {}", to_ignore.join(", ")));
+    }
+    if !resolved.skills.entries.is_empty() {
+        let outcome = skills_bucket::sync(
+            &resolved.skills,
+            &resolved.harnesses,
+            root,
+            update,
+            SkillScope::Project,
+        )?;
+        applied.extend(outcome.applied);
+    }
+    let report = check(root, project, inputs)?;
+    Ok(ProjectOutcome { applied, report })
+}
+
+// ---------------------------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct InitOutcome {
+    pub path: PathBuf,
+    pub notes: Vec<String>,
+}
+
+/// Scaffolds `.maga/project.toml` from what the project already has: project skills known to the
+/// `skills` CLI and registry servers already present in its harness MCP files.
+pub fn init(
+    root: &Path,
+    inputs: &Inputs,
+    profile: Option<&str>,
+    force: bool,
+) -> Result<InitOutcome, String> {
+    let path = root.join(PROJECT_FILE);
+    if path.exists() && !force {
+        return Err(format!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        ));
+    }
+    if let Some(name) = profile
+        && !inputs.profiles.profiles.contains_key(name)
+    {
+        return Err(format!("profile '{name}' is not defined in profiles.toml"));
+    }
+    let mut notes = Vec::new();
+
+    let mut names = BTreeSet::new();
+    for &kind in inputs.enabled {
+        let (rel, toml_format) = project_file(kind);
+        let file_root = read_root(&root.join(rel), toml_format)?;
+        if let Some(map) = servers_ref(&file_root, &servers_path(kind, &file_root)) {
+            names.extend(
+                map.keys()
+                    .filter(|n| inputs.registry.contains_key(*n))
+                    .cloned(),
+            );
+        }
+    }
+
+    let mut by_source: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    match skills::list_installed(root) {
+        Ok(installed) => {
+            for s in installed
+                .iter()
+                .filter(|s| s.scope() == SkillScope::Project)
+            {
+                if let Some(source) = &s.source {
+                    by_source
+                        .entry(source.clone())
+                        .or_default()
+                        .insert(s.name.clone());
+                }
+            }
+        }
+        Err(e) => notes.push(format!("skills not scanned: {e}")),
+    }
+
+    let mut text = String::from(
+        "# Maga project scope: commit this file and skills-lock.json.\n\
+         # `maga project check` shows drift, `maga project sync [--update]` fixes it.\n",
+    );
+    if let Some(p) = profile {
+        text.push_str(&format!("profile = \"{p}\"\n"));
+    } else {
+        text.push_str("# profile = \"work\"   # a set from profiles.toml (mcps + skills)\n");
+    }
+    text.push_str("\n[mcps]\n");
+    let quoted = |items: &mut dyn Iterator<Item = &String>| {
+        items
+            .map(|i| format!("\"{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    text.push_str(&format!("include = [{}]\n", quoted(&mut names.iter())));
+    text.push_str("exclude = []\n");
+    text.push_str("\n# [harnesses]\n# grok = false   # opt a harness out of this project\n");
+    for (source, skill_names) in &by_source {
+        text.push_str(&format!(
+            "\n[[skills]]\nsource = \"{source}\"\nnames = [{}]\n",
+            quoted(&mut skill_names.iter())
+        ));
+    }
+    // Written text must parse and resolve before it is saved.
+    let parsed = ProjectConfig::parse(&text)?;
+    resolve(&parsed, inputs)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    Ok(InitOutcome { path, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> BTreeMap<String, McpServerConfig> {
+        let mut r = BTreeMap::new();
+        r.insert(
+            "docs".into(),
+            McpServerConfig::new_http("https://docs.example/mcp"),
+        );
+        let mut db = McpServerConfig::new_stdio("db-mcp", vec![]);
+        db.env.insert("DB_TOKEN".into(), "${DB_TOKEN}".into());
+        r.insert("db".into(), db);
+        r.insert("spotify".into(), McpServerConfig::new_stdio("spot", vec![]));
+        r
+    }
+
+    fn profiles() -> ProfilesConfig {
+        ProfilesConfig::from_toml_str(
+            "[profiles.work]\nmcps = ['docs','db']\nskills = ['o/r@a', 'p/q#v1']\n\
+             [profiles.legacy]\ninclude = ['sp*']\n[profiles.empty]\ndescription = 'x'\n",
+        )
+        .unwrap()
+    }
+
+    fn inputs<'a>(
+        reg: &'a BTreeMap<String, McpServerConfig>,
+        prof: &'a ProfilesConfig,
+    ) -> Inputs<'a> {
+        Inputs {
+            registry: reg,
+            profiles: prof,
+            enabled: &HarnessKind::ALL,
+            exe: "/bin/maga",
+        }
+    }
+
+    #[test]
+    fn resolves_profile_overrides_excludes_and_opt_outs() {
+        let (reg, prof) = (registry(), profiles());
+        let project = ProjectConfig::parse(
+            "profile='work'\n[mcps]\ninclude=['spotify']\nexclude=['db']\n\
+             [harnesses]\ngrok=false\n[[skills]]\nsource='o/r'\nnames=['b']\n",
+        )
+        .unwrap();
+        let r = resolve(&project, &inputs(&reg, &prof)).unwrap();
+        assert_eq!(
+            r.servers.into_iter().collect::<Vec<_>>(),
+            ["docs", "spotify"]
+        );
+        assert!(!r.harnesses.contains(&HarnessKind::Grok));
+        // Project entry for o/r replaces the profile's; p/q comes from the profile.
+        let sources: Vec<_> = r.skills.entries.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(sources, ["o/r", "p/q"]);
+        assert_eq!(r.skills.entries[0].names, ["b"]);
+        assert_eq!(r.skills.entries[1].git_ref.as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn rejects_unknown_servers_profiles_and_harnesses() {
+        let (reg, prof) = (registry(), profiles());
+        let bad_server = ProjectConfig::parse("[mcps]\ninclude=['nope']\n").unwrap();
+        assert!(resolve(&bad_server, &inputs(&reg, &prof)).is_err());
+        let bad_profile = ProjectConfig::parse("profile='ghost'\n").unwrap();
+        assert!(resolve(&bad_profile, &inputs(&reg, &prof)).is_err());
+        assert!(ProjectConfig::parse("[harnesses]\nvim=false\n").is_err());
+        assert!(ProjectConfig::parse("bogus=1\n").is_err());
+        // A profile without server lists contributes none (it would mean "all" globally).
+        let empty = ProjectConfig::parse("profile='empty'\n").unwrap();
+        assert!(
+            resolve(&empty, &inputs(&reg, &prof))
+                .unwrap()
+                .servers
+                .is_empty()
+        );
+        // Legacy `include` profiles still work.
+        let legacy = ProjectConfig::parse("profile='legacy'\n").unwrap();
+        let servers = resolve(&legacy, &inputs(&reg, &prof)).unwrap().servers;
+        assert_eq!(servers.into_iter().collect::<Vec<_>>(), ["spotify"]);
+    }
+
+    #[test]
+    fn renders_references_only_and_secret_servers_as_exec_stubs() {
+        let reg = registry();
+        let stub = render(HarnessKind::Claude, "db", &reg["db"], "/bin/maga").unwrap();
+        assert_eq!(stub["command"], "/bin/maga");
+        assert_eq!(stub["args"], serde_json::json!(["exec", "db"]));
+        assert!(stub.get("env").is_none());
+        let oc = render(HarnessKind::OpenCode, "db", &reg["db"], "/bin/maga").unwrap();
+        assert_eq!(
+            oc["command"],
+            serde_json::json!(["/bin/maga", "exec", "db"])
+        );
+        let plain = render(HarnessKind::Antigravity, "docs", &reg["docs"], "/bin/maga").unwrap();
+        assert_eq!(plain["url"], "https://docs.example/mcp");
+        let mut leaky = McpServerConfig::new_stdio("x", vec![]);
+        leaky.env.insert("API_TOKEN".into(), "sk-live-123".into());
+        assert!(render(HarnessKind::Claude, "leaky", &leaky, "/bin/maga").is_err());
+    }
+
+    #[test]
+    fn merge_keeps_user_keys_and_replaces_managed_ones() {
+        let existing = serde_json::json!({"command":"old","env":{"A":"1"},"tools":["x"]});
+        let desired = serde_json::json!({"type":"stdio","command":"new"});
+        let merged = merge_entry(Some(&existing), &desired);
+        assert_eq!(
+            merged,
+            serde_json::json!({"tools":["x"],"type":"stdio","command":"new"})
+        );
+        assert_eq!(merge_entry(Some(&merged), &desired), merged);
+    }
+
+    #[test]
+    fn opencode_keeps_its_existing_server_map_form() {
+        let flat = serde_json::json!({"mcp":{"a":{"type":"local"}}});
+        let nested = serde_json::json!({"mcp":{"servers":{"a":{"type":"local"}}}});
+        let (flat, nested) = (flat.as_object().unwrap(), nested.as_object().unwrap());
+        assert_eq!(servers_path(HarnessKind::OpenCode, flat), ["mcp"]);
+        assert_eq!(
+            servers_path(HarnessKind::OpenCode, nested),
+            ["mcp", "servers"]
+        );
+        assert_eq!(servers_path(HarnessKind::OpenCode, &Map::new()), ["mcp"]);
+    }
+}

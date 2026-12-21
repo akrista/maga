@@ -17,9 +17,10 @@ use crate::domain::project;
 use crate::domain::skills::{self, SkillScope};
 use crate::domain::skills_bucket;
 use crate::domain::storage::StoragePaths;
+use crate::domain::{doctor, wiki};
 
 /// Tools that change files or install software: only available with `MAGA_MCP_MUTATIONS=1`.
-pub const MUTATING: [&str; 8] = [
+pub const MUTATING: [&str; 9] = [
     "toggle_server",
     "sync",
     "set_server_harness",
@@ -28,6 +29,7 @@ pub const MUTATING: [&str; 8] = [
     "sync_skills_bucket",
     "sync_project",
     "init_project",
+    "sync_wikis",
 ];
 
 pub fn is_mutating(name: &str) -> bool {
@@ -79,6 +81,21 @@ pub fn read_definitions() -> Vec<Value> {
         json!({
             "name": "check_skills_bucket",
             "description": "Compare the user's skills bucket (skills.toml: the skills every harness should have) with what is installed: missing, not linked for a harness, linked where not wanted, outdated upstream and unmanaged skills. Read-only; checking upstream contacts GitHub through the skills CLI.",
+            "inputSchema": { "type": "object", "properties": {} },
+        }),
+        json!({
+            "name": "check_wikis",
+            "description": "Check the LLM wikis registered in wikis.toml (markdown vaults indexed by qmd): local path and git repo, branch and ahead/behind as of the last fetch, qmd installed, collection registered for the right folder, index stale versus the files on disk, embeddings pending. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Wiki name. Defaults to all wikis." },
+                },
+            },
+        }),
+        json!({
+            "name": "doctor",
+            "description": "Check the external tools maga relies on: git, bun/node/npx, the skills CLI (how it would run), qmd, pandoc, defuddle and the command of every enabled stdio MCP server, with versions and one install suggestion per missing item. Read-only, never installs.",
             "inputSchema": { "type": "object", "properties": {} },
         }),
         json!({
@@ -141,6 +158,17 @@ pub fn write_definitions() -> Vec<Value> {
             },
         }),
         json!({
+            "name": "sync_wikis",
+            "description": "Bring LLM wikis up to date: register the qmd collection if missing, run qmd update and, when the wiki embeds and documents are pending, qmd embed. With pull=true first run git pull --ff-only, only if the working tree is clean. Never edits notes and never clones.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Wiki name. Defaults to all wikis." },
+                    "pull": { "type": "boolean", "description": "Fast-forward pull first. Defaults to false." },
+                },
+            },
+        }),
+        json!({
             "name": "sync_project",
             "description": "Make the project in the server's working directory match .maga/project.toml: write each harness's project-level MCP file (references only, never secret values; entries maga does not own are kept), git-ignore those files, and install/link project skills through the skills CLI (refreshing skills-lock.json). With update=true, first moves unpinned project skills to their newest upstream commit.",
             "inputSchema": {
@@ -177,6 +205,9 @@ pub fn call(
         "list_skills" => list_skills(),
         "check_skills_bucket" => check_skills_bucket(paths),
         "check_project" => check_project(paths),
+        "check_wikis" => check_wikis(args, paths),
+        "sync_wikis" => sync_wikis(args, paths),
+        "doctor" => doctor(paths),
         "sync_project" => sync_project(args, paths),
         "init_project" => init_project(args, paths),
         "sync_skills_bucket" => sync_skills_bucket(args, paths),
@@ -429,6 +460,73 @@ fn sync_skills_bucket(args: &Value, paths: &StoragePaths) -> Result<Value, Dispa
     let mut result = report_json(&outcome.report);
     result["applied"] = json!(outcome.applied);
     Ok(result)
+}
+
+fn wiki_report_json(report: &wiki::WikiReport) -> Value {
+    let mark = |m: wiki::Mark| match m {
+        wiki::Mark::Ok => "ok",
+        wiki::Mark::Info => "info",
+        wiki::Mark::Warn => "warn",
+        wiki::Mark::Fail => "fail",
+    };
+    json!({
+        "name": report.name,
+        "in_sync": !report.is_drift(),
+        "items": report.items.iter().map(|i| json!({ "status": mark(i.mark), "text": i.text })).collect::<Vec<_>>(),
+    })
+}
+
+fn load_wikis(args: &Value, paths: &StoragePaths) -> Result<wiki::WikisRegistry, DispatchError> {
+    let registry =
+        wiki::WikisRegistry::load(&wiki::wikis_path(paths)).map_err(DispatchError::Tool)?;
+    if let Some(name) = args.get("name").and_then(Value::as_str) {
+        registry.select(Some(name)).map_err(DispatchError::Tool)?;
+    }
+    Ok(registry)
+}
+
+fn check_wikis(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let registry = load_wikis(args, paths)?;
+    let name = args.get("name").and_then(Value::as_str);
+    let selected = registry.select(name).map_err(DispatchError::Tool)?;
+    let wikis: Vec<Value> = selected
+        .into_iter()
+        .map(|(n, e)| wiki_report_json(&wiki::check(n, e)))
+        .collect();
+    Ok(json!({ "total": wikis.len(), "wikis": wikis }))
+}
+
+fn sync_wikis(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let registry = load_wikis(args, paths)?;
+    let pull = args.get("pull").and_then(Value::as_bool).unwrap_or(false);
+    let name = args.get("name").and_then(Value::as_str);
+    let selected = registry.select(name).map_err(DispatchError::Tool)?;
+    let mut wikis = Vec::new();
+    for (n, e) in selected {
+        let out = wiki::sync(n, e, pull).map_err(DispatchError::Tool)?;
+        let mut json = wiki_report_json(&out.report);
+        json["applied"] = json!(out.applied);
+        json["skipped"] = json!(out.skipped);
+        wikis.push(json);
+    }
+    Ok(json!({ "total": wikis.len(), "wikis": wikis }))
+}
+
+fn doctor(paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let report = doctor::run(paths).map_err(DispatchError::Tool)?;
+    let status = |s: doctor::Status| match s {
+        doctor::Status::Ok => "ok",
+        doctor::Status::Missing => "missing",
+        doctor::Status::Optional => "optional",
+    };
+    Ok(json!({
+        "ok": !report.has_missing_required(),
+        "install": report.install_line(),
+        "items": report.items.iter().map(|i| json!({
+            "name": i.name, "status": status(i.status), "detail": i.detail,
+            "note": i.note, "install": i.install,
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 fn project_report_json(report: &project::ProjectReport) -> Value {
@@ -757,6 +855,8 @@ mod tests {
             "search_skills",
             "check_skills_bucket",
             "check_project",
+            "check_wikis",
+            "doctor",
         ] {
             assert!(read_only.contains(&name.to_string()), "{name}");
         }

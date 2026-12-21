@@ -181,6 +181,34 @@ maga project sync [--update]         # write MCP files, git-ignore them, install
   - Drift shows as `claude (...): not approved / stale approval / not disabled / still disabled`. Docs: [MCP](https://code.claude.com/docs/en/mcp), [settings](https://code.claude.com/docs/en/settings).
 - MCP: `check_project` (read), `sync_project` and `init_project` (need `MAGA_MCP_MUTATIONS=1`).
 
+### LLM wikis (`maga wiki`)
+
+A wiki is a markdown vault (for example an Obsidian repo with its notes under `content/`) that [`qmd`](https://github.com/tobi/qmd) (`bun add -g @tobilu/qmd`) indexes so agents can search it. `~/.config/maga/wikis.toml` lists them:
+
+```toml
+[wikis.rockery]
+path = "~/Documents/GitHub/rockery"            # your clone; maga never picks a location
+remote = "https://github.com/you/rockery.git"  # only used by `maga wiki clone`
+content_dir = "content"   # default
+collection = "rockery"    # qmd collection, default: the wiki name
+branch = "master"         # optional: warn when the clone is on another branch
+embed = true              # default
+```
+
+| Command | What it does |
+| :--- | :--- |
+| `maga wiki list` | Registered wikis |
+| `maga wiki add <name> --path <dir> [--remote <url>] [--content-dir ..] [--collection ..] [--branch ..] [--no-embed]` | Write the entry to `wikis.toml` |
+| `maga wiki check [name]` | Read-only: path and git repo, branch, ahead/behind (as of the last fetch, no fetch is done), qmd installed, collection registered for the right folder, index stale versus the files (count and modification times), embeddings pending |
+| `maga wiki sync [name] [--pull]` | Optional `git pull --ff-only` (skipped unless the work tree is clean), register the collection if missing, `qmd update`, then `qmd embed` when `embed` is on and documents are pending. `--check` = `check` |
+| `maga wiki clone <name>` | `git clone` the `remote` into `path` (refuses a non-empty folder) |
+
+Exit codes as `maga skills check`: 0 converged, 1 drift, 3 error. The index age is read from qmd's SQLite file (`INDEX_PATH`, else `$XDG_CACHE_HOME/qmd/index.sqlite`). MCP: `check_wikis` (read), `sync_wikis` (needs `MAGA_MCP_MUTATIONS=1`; optional `name`, `pull`). Writing notes is not implemented yet.
+
+### Dependency check (`maga doctor`)
+
+Reports what is installed, with versions where cheap: `git`, `bun`, `node`, `npx`, how the `skills` CLI would run (`bunx skills`, `npx -y skills` or `MAGA_SKILLS_CMD`; nothing is installed or executed), `qmd`, and the recommended `pandoc` and `defuddle`. Items become required when something needs them: `qmd` with registered wikis, the skills CLI with a `skills.toml`, `git` always, and the command of every enabled stdio MCP server (the Windows `cmd /c` wrapper is looked through; `.cmd`/`.exe` shims resolve via `PATHEXT`). The last line is a single install suggestion for everything missing (scoop on Windows, apt/curl elsewhere, `bun add -g` for qmd and defuddle). Exit 0 when no required item is missing, 1 otherwise, 3 on error. MCP: `doctor` (read).
+
 ### Secret delivery (per harness)
 
 `~/.config/maga/.env.local` is the only place `maga` keeps secret values. When syncing, `${VAR}` references in `mcp.toml` are delivered like this (documentation checked 2026-11-27):
@@ -449,6 +477,9 @@ NODE_ENV = "production"
 | `install_skill` | yes | Install `owner/repo[@skill]` through the `skills` CLI (strictly validated: no URLs, paths or options) |
 | `set_skill_harness` | yes | Link or unlink an installed skill for one harness |
 | `check_skills_bucket` | | Drift between `skills.toml` and the installed skills (missing, not linked, outdated, unmanaged) |
+| `check_wikis` | | LLM wiki health: git state, qmd collection, stale index, pending embeddings |
+| `sync_wikis` | yes | Register the qmd collection, `qmd update`/`embed` (optional `pull`: fast-forward only, clean tree only) |
+| `doctor` | | Which of git, bun/npx, the skills CLI, qmd, pandoc, defuddle and enabled MCP server commands are missing |
 | `sync_skills_bucket` | yes | Install and link the bucket through the `skills` CLI (`update` also moves unpinned skills to newest upstream) |
 
 Secret **values** are never returned: endpoints, flags and URL credentials are masked, and every response is scrubbed of the values in `.env.local` and of any secret still literal in the registry. Deliberately not exposed: adding or deleting servers (it would let an agent register an arbitrary command), plugin uninstall, skill removal, guidelines and refs, self-update and settings. Those stay in the TUI.

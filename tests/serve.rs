@@ -180,6 +180,8 @@ fn full_session_with_mutations() {
             "list_skills",
             "search_skills",
             "check_skills_bucket",
+            "check_wikis",
+            "doctor",
             "check_project",
             "toggle_server",
             "sync",
@@ -187,6 +189,7 @@ fn full_session_with_mutations() {
             "install_skill",
             "set_skill_harness",
             "sync_skills_bucket",
+            "sync_wikis",
             "sync_project",
             "init_project"
         ]
@@ -331,6 +334,8 @@ fn read_only_session() {
             "list_skills",
             "search_skills",
             "check_skills_bucket",
+            "check_wikis",
+            "doctor",
             "check_project"
         ]
     );

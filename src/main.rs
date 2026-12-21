@@ -124,12 +124,64 @@ enum Command {
         #[command(subcommand)]
         action: ProjectAction,
     },
+    /// LLM wikis (`wikis.toml`): markdown vaults indexed by `qmd` so agents can search them.
+    Wiki {
+        #[command(subcommand)]
+        action: WikiAction,
+    },
+    /// Check the tools maga relies on (git, bun/npx, the skills CLI, qmd, pandoc, defuddle and the
+    /// commands of enabled MCP servers). Never installs anything. Exit: 0 ok, 1 required item
+    /// missing, 3 error.
+    Doctor,
     /// Launch an MCP server from the registry with its secrets resolved. Stdio servers run with
     /// passthrough; remote (HTTP) servers are bridged to stdio (Streamable HTTP, JSON or SSE).
     Exec {
         /// Server name as listed in mcp.toml.
         server: String,
     },
+}
+
+/// `maga wiki` actions. Exit codes: 0 converged, 1 drift, 3 error.
+#[derive(Debug, Clone, Subcommand)]
+enum WikiAction {
+    /// List the registered wikis.
+    List,
+    /// Register a wiki in wikis.toml (maga never clones anywhere by itself).
+    Add {
+        name: String,
+        /// Local clone of the vault.
+        #[arg(long)]
+        path: String,
+        /// Git URL, used only by `maga wiki clone`.
+        #[arg(long)]
+        remote: Option<String>,
+        /// Folder with the notes inside the clone [default: content].
+        #[arg(long)]
+        content_dir: Option<String>,
+        /// qmd collection name [default: the wiki name].
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        /// Do not generate embeddings on sync.
+        #[arg(long)]
+        no_embed: bool,
+    },
+    /// Report path, git state (ahead/behind as of the last fetch), qmd collection, stale index and
+    /// pending embeddings without changing anything.
+    Check { name: Option<String> },
+    /// Register the qmd collection if missing, `qmd update`, then `qmd embed` when pending.
+    Sync {
+        name: Option<String>,
+        /// First `git pull --ff-only`, only when the working tree is clean.
+        #[arg(long)]
+        pull: bool,
+        /// Same as `maga wiki check`.
+        #[arg(long)]
+        check: bool,
+    },
+    /// `git clone` the wiki's `remote` into its `path`.
+    Clone { name: String },
 }
 
 /// `maga project` actions. Exit codes: 0 converged, 1 drift, 3 error.
@@ -211,7 +263,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut exec_server = None;
     let mut skills_action = None;
     let mut project_action = None;
+    let mut wiki_action = None;
+    let mut doctor = false;
     match cli.command.take() {
+        Some(Command::Wiki { action }) => wiki_action = Some(action),
+        Some(Command::Doctor) => doctor = true,
         Some(Command::Project { action }) => project_action = Some(action),
         Some(Command::Exec { server }) => exec_server = Some(server),
         Some(Command::Skills { action }) => skills_action = Some(action),
@@ -323,6 +379,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(action) = skills_action {
         std::process::exit(run_skills_command(&paths, action));
+    }
+
+    if let Some(action) = wiki_action {
+        std::process::exit(run_wiki_command(&paths, action));
+    }
+
+    if doctor {
+        std::process::exit(run_doctor_command(&paths));
     }
 
     if let Some(action) = project_action {
@@ -755,5 +819,155 @@ fn run_skills_command(paths: &StoragePaths, action: SkillsAction) -> i32 {
             show(&outcome.report)
         }
         Err(e) => fail(e),
+    }
+}
+
+/// `maga doctor`: exit 0 when nothing required is missing, 1 otherwise, 3 on error.
+fn run_doctor_command(paths: &StoragePaths) -> i32 {
+    match crate::domain::doctor::run(paths) {
+        Ok(report) => {
+            for line in report.lines() {
+                println!("{line}");
+            }
+            i32::from(report.has_missing_required())
+        }
+        Err(e) => {
+            eprintln!("\x1b[1;31m✗ maga doctor:\x1b[0m {e}");
+            3
+        }
+    }
+}
+
+/// `maga wiki ...`: returns the process exit code.
+fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
+    use crate::domain::wiki::{self, WikiEntry, WikisRegistry};
+    let fail = |e: String| {
+        eprintln!("\x1b[1;31m✗ maga wiki:\x1b[0m {e}");
+        3
+    };
+    let file = wiki::wikis_path(paths);
+    let mut registry = match WikisRegistry::load(&file) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    match action {
+        WikiAction::List => {
+            if registry.wikis.is_empty() {
+                println!(
+                    "No wikis registered ({}). Add one with `maga wiki add <name> --path <dir>`.",
+                    file.display()
+                );
+            }
+            for (name, e) in &registry.wikis {
+                let remote = e
+                    .remote
+                    .as_deref()
+                    .map(|r| format!(", remote {r}"))
+                    .unwrap_or_default();
+                println!(
+                    "  {name:<16} {}  [collection {}{remote}]",
+                    e.root().display(),
+                    e.collection_name(name),
+                );
+            }
+            0
+        }
+        WikiAction::Add {
+            name,
+            path,
+            remote,
+            content_dir,
+            collection,
+            branch,
+            no_embed,
+        } => {
+            let path = if path.starts_with('~') {
+                path
+            } else {
+                match std::path::absolute(&path) {
+                    Ok(p) => p.to_string_lossy().into_owned(),
+                    Err(e) => return fail(format!("bad path: {e}")),
+                }
+            };
+            let entry = WikiEntry {
+                path,
+                remote,
+                content_dir,
+                collection,
+                branch,
+                embed: no_embed.then_some(false),
+            };
+            match registry
+                .add(&name, entry)
+                .and_then(|()| registry.save(&file))
+            {
+                Ok(()) => {
+                    println!(
+                        "\x1b[1;32m✓\x1b[0m Added wiki '{name}' to {}",
+                        file.display()
+                    );
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        WikiAction::Clone { name } => match registry.select(Some(&name)) {
+            Ok(selected) => match wiki::clone_wiki(&name, selected[0].1) {
+                Ok(msg) => {
+                    println!("\x1b[1;32m✓\x1b[0m {msg}");
+                    0
+                }
+                Err(e) => fail(e),
+            },
+            Err(e) => fail(e),
+        },
+        WikiAction::Check { name }
+        | WikiAction::Sync {
+            name, check: true, ..
+        } => match registry.select(name.as_deref()) {
+            Ok(selected) => {
+                if selected.is_empty() {
+                    println!("No wikis registered.");
+                }
+                let mut drift = false;
+                for (n, entry) in selected {
+                    let report = wiki::check(n, entry);
+                    drift |= report.is_drift();
+                    report.lines().iter().for_each(|l| println!("{l}"));
+                }
+                i32::from(drift)
+            }
+            Err(e) => fail(e),
+        },
+        WikiAction::Sync { name, pull, .. } => match registry.select(name.as_deref()) {
+            Ok(selected) => {
+                if selected.is_empty() {
+                    println!("No wikis registered.");
+                }
+                let mut code = 0;
+                for (n, entry) in selected {
+                    match wiki::sync(n, entry, pull) {
+                        Ok(out) => {
+                            for call in &out.applied {
+                                println!("  ran: {call}");
+                            }
+                            for note in &out.skipped {
+                                println!("\x1b[1;33m!\x1b[0m {note}");
+                            }
+                            out.report.lines().iter().for_each(|l| println!("{l}"));
+                            if out.report.has_fail() {
+                                code = code.max(1);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("\x1b[1;31m✗ maga wiki:\x1b[0m {e}");
+                            code = 3;
+                        }
+                    }
+                }
+                code
+            }
+            Err(e) => fail(e),
+        },
     }
 }

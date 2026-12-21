@@ -216,8 +216,7 @@ pub fn load_launch(paths: &StoragePaths, name: &str) -> Result<Launch, ExecError
 /// Finds `command` the way Windows would with PATHEXT: bare names are searched in `dirs`, names
 /// with a path are taken as given; both try the name as-is when it already ends in an executable
 /// extension, then with each of `exts` appended (`npx` -> `npx.cmd`).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn find_program(command: &str, dirs: &[PathBuf], exts: &[String]) -> Option<PathBuf> {
+pub(crate) fn find_program(command: &str, dirs: &[PathBuf], exts: &[String]) -> Option<PathBuf> {
     let has_exec_ext = |name: &str| {
         let lower = name.to_ascii_lowercase();
         exts.iter()

@@ -467,7 +467,17 @@ fn leaks(text: &str, private_root: &str, content_rel: &str) -> Vec<String> {
         while let Some(at) = lower[from..].find(&needle) {
             let start = from + at;
             let before = lower[..start].chars().next_back();
-            if !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            // A bare `private/` only counts as a link or code path (`[[private/`, `](private/`,
+            // `\`private/`): prose like "public/private" or "private/local" is not a leak.
+            let relative_needle = needle != private_root;
+            let counts = if relative_needle {
+                let mut prev = lower[..start].chars().rev();
+                let (b1, b2) = (prev.next(), prev.next());
+                b1.is_some_and(|c| "[(`\"'|/".contains(c)) || (b1 == Some(' ') && b2 == Some(':'))
+            } else {
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            };
+            if counts {
                 let end = (start + needle.len() + 24).min(lower.len());
                 let end = (end..=lower.len())
                     .find(|i| text.is_char_boundary(*i))
@@ -1354,5 +1364,28 @@ mod tests {
         other.collection = Some("elsewhere".into());
         assert!(refresh_index("rockery", &other).contains("not registered"));
         FAKE_QMD.with(|q| *q.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod leak_prose_tests {
+    use super::leaks;
+
+    #[test]
+    fn prose_with_private_slash_is_not_a_leak_but_links_and_paths_are() {
+        let root = "content/private";
+        let rel = "content";
+        assert!(
+            leaks(
+                "keep private/local dev tasks apart; public/private split",
+                root,
+                rel
+            )
+            .is_empty()
+        );
+        assert!(!leaks("see [[private/tasks/x]]", root, rel).is_empty());
+        assert!(!leaks("see [x](private/tasks/x)", root, rel).is_empty());
+        assert!(!leaks("path `private/tasks/`", root, rel).is_empty());
+        assert!(!leaks("in content/private/ideas", root, rel).is_empty());
     }
 }

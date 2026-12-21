@@ -105,7 +105,9 @@ impl BucketEntry {
     }
 
     fn selects(&self, skill: &InstalledSkill) -> bool {
-        skill.scope() == SkillScope::Global
+        // `path: null` = recorded in the lockfile but missing on disk, i.e. not installed.
+        skill.path.is_some()
+            && skill.scope() == SkillScope::Global
             && skill.source.as_deref() == Some(self.source.as_str())
             && (self.names.is_empty() || self.names.contains(&skill.name))
     }

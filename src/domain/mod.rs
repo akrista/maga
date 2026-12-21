@@ -13,5 +13,6 @@ pub mod reconcile;
 pub mod refs;
 pub mod secrets;
 pub mod skills;
+pub mod skills_bucket;
 pub mod storage;
 pub mod update;

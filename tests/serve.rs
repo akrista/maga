@@ -179,11 +179,13 @@ fn full_session_with_mutations() {
             "list_secrets",
             "list_skills",
             "search_skills",
+            "check_skills_bucket",
             "toggle_server",
             "sync",
             "set_server_harness",
             "install_skill",
-            "set_skill_harness"
+            "set_skill_harness",
+            "sync_skills_bucket"
         ]
     );
 
@@ -324,7 +326,8 @@ fn read_only_session() {
             "list_plugins",
             "list_secrets",
             "list_skills",
-            "search_skills"
+            "search_skills",
+            "check_skills_bucket"
         ]
     );
 

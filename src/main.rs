@@ -41,6 +41,10 @@ struct Cli {
     #[arg(long)]
     plugins_config: Option<PathBuf>,
 
+    /// Override path to the skills bucket (`~/.config/maga/skills.toml`).
+    #[arg(long)]
+    skills_config: Option<PathBuf>,
+
     /// Override path to Antigravity `mcp_config.json` (`~/.gemini/config/mcp_config.json`).
     #[arg(long)]
     agy_config: Option<PathBuf>,
@@ -107,12 +111,38 @@ enum Command {
     CheckUpdate,
     /// Print the installed maga version (same as `--version`).
     Version,
+    /// Manage the skills bucket (`skills.toml`): skills every harness should have, installed
+    /// through the `skills` CLI (needs bun or npx).
+    Skills {
+        #[command(subcommand)]
+        action: SkillsAction,
+    },
     /// Launch an MCP server from the registry with its secrets resolved. Stdio servers run with
     /// passthrough; remote (HTTP) servers are bridged to stdio (Streamable HTTP, JSON or SSE).
     Exec {
         /// Server name as listed in mcp.toml.
         server: String,
     },
+}
+
+/// `maga skills` actions. Exit codes: 0 converged, 1 drift, 3 error.
+#[derive(Debug, Clone, Copy, Subcommand)]
+enum SkillsAction {
+    /// Report drift between skills.toml and the installed skills (missing, not linked, outdated,
+    /// extra) without writing anything.
+    Check,
+    /// Install and link what skills.toml lists so every harness has it. Never removes skills that
+    /// are not in the bucket.
+    Sync {
+        /// Same as `maga skills check`.
+        #[arg(long)]
+        check: bool,
+        /// First move unpinned bucket skills to their newest upstream commit.
+        #[arg(long)]
+        update: bool,
+    },
+    /// Update unpinned bucket skills to their newest upstream commit (same as `sync --update`).
+    Update,
 }
 
 /// RAII guard that ensures raw mode and alternate screen are always restored on exit or panic.
@@ -145,8 +175,10 @@ fn install_panic_hook() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
     let mut exec_server = None;
+    let mut skills_action = None;
     match cli.command.take() {
         Some(Command::Exec { server }) => exec_server = Some(server),
+        Some(Command::Skills { action }) => skills_action = Some(action),
         Some(Command::Update) => cli.update = true,
         Some(Command::CheckUpdate) => cli.check_update = true,
         Some(Command::Version) => {
@@ -226,6 +258,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(mcp_cfg) = cli.mcp_config {
         paths.mcp_toml = mcp_cfg;
     }
+    if let Some(skills_cfg) = cli.skills_config {
+        paths.skills_toml = skills_cfg;
+    }
     if let Some(plugins_cfg) = cli.plugins_config {
         paths.plugins_toml = plugins_cfg;
     }
@@ -248,6 +283,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(opencode) = cli.opencode_config {
         paths.opencode_json = opencode;
         paths.opencode_overridden = true;
+    }
+
+    if let Some(action) = skills_action {
+        std::process::exit(run_skills_command(&paths, action));
     }
 
     // `maga exec`: stdout belongs to the launched server, so errors go to stderr only.
@@ -529,5 +568,61 @@ fn local_sibling(path: &std::path::Path) -> PathBuf {
 fn print_exec_warnings(loaded: &LoadedConfigs, paths: &StoragePaths) {
     for warning in loaded.exec_mode_report(paths) {
         println!("\x1b[1;33m!\x1b[0m {warning}");
+    }
+}
+
+/// `maga skills ...`: runs against the bucket and returns the process exit code.
+fn run_skills_command(paths: &StoragePaths, action: SkillsAction) -> i32 {
+    use crate::domain::skills_bucket::{self as bucket, Report};
+    let fail = |e: String| {
+        eprintln!("\x1b[1;31m✗ maga skills:\x1b[0m {e}");
+        3
+    };
+    let (check_only, update) = match action {
+        SkillsAction::Check | SkillsAction::Sync { check: true, .. } => (true, false),
+        SkillsAction::Sync { update, .. } => (false, update),
+        SkillsAction::Update => (false, true),
+    };
+    let enabled = match LoadedConfigs::load(paths) {
+        Ok(l) => l.config.tools.enabled_harnesses(),
+        Err(e) => return fail(e),
+    };
+    let wanted = match bucket::Bucket::load(&paths.skills_toml) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let show = |report: &Report| {
+        for line in report.lines() {
+            println!("{line}");
+        }
+        if report.is_drift() { 1 } else { 0 }
+    };
+    if check_only {
+        return match bucket::check(&wanted, &enabled, &cwd) {
+            Ok(report) if !report.is_drift() => {
+                println!("\x1b[1;32m✓\x1b[0m Skills match skills.toml.");
+                show(&report)
+            }
+            Ok(report) => {
+                println!("\x1b[1;33m!\x1b[0m Skills drift from skills.toml:");
+                show(&report)
+            }
+            Err(e) => fail(e),
+        };
+    }
+    match bucket::sync(&wanted, &enabled, &cwd, update) {
+        Ok(outcome) => {
+            for call in &outcome.applied {
+                println!("  ran: {call}");
+            }
+            if outcome.report.is_drift() {
+                println!("\x1b[1;33m!\x1b[0m Still drifting after sync:");
+            } else {
+                println!("\x1b[1;32m✓\x1b[0m Skills match skills.toml.");
+            }
+            show(&outcome.report)
+        }
+        Err(e) => fail(e),
     }
 }

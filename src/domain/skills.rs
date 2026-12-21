@@ -116,7 +116,7 @@ pub fn set_enabled_args(
 }
 
 /// Removes ANSI escape sequences (the CLI colors output even when piped on some platforms).
-fn strip_ansi(input: &str) -> String {
+pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -189,6 +189,37 @@ pub fn run_skills(args: &[String], cwd: &Path) -> Result<String, String> {
     if let Some(result) = test_support::mocked(args) {
         return result;
     }
+    let (ok, text) = run_skills_status(args, cwd)?;
+    if ok {
+        return Ok(text);
+    }
+    Err(format!(
+        "skills {}: {}",
+        args.first().map_or("", |s| s),
+        last_line(&text)
+    ))
+}
+
+/// Last meaningful line of CLI output, without box-drawing decoration.
+pub fn last_line(text: &str) -> String {
+    strip_ansi(text)
+        .lines()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "│■╰▶".contains(c)))
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("unknown error")
+        .to_string()
+}
+
+/// Like [`run_skills`] but a non-zero exit is not an error: returns `(success, output)`, where
+/// the output of a failed run is stdout followed by stderr. `Err` only if the CLI cannot start.
+pub fn run_skills_status(args: &[String], cwd: &Path) -> Result<(bool, String), String> {
+    #[cfg(test)]
+    if let Some(result) = test_support::mocked(args) {
+        return Ok(match result {
+            Ok(out) => (true, out),
+            Err(out) => (false, out),
+        });
+    }
     let launcher: Vec<String> = match std::env::var("MAGA_SKILLS_CMD") {
         Ok(custom) if !custom.trim().is_empty() => {
             custom.split_whitespace().map(String::from).collect()
@@ -209,23 +240,19 @@ pub fn run_skills(args: &[String], cwd: &Path) -> Result<String, String> {
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("Could not run `{}`: {e} (install bun or node)", launcher[0]))?;
+        .map_err(|e| {
+            format!(
+                "Could not run `{}`: {e} (install bun or node to use the skills CLI)",
+                launcher[0]
+            )
+        })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if output.status.success() {
-        return Ok(stdout);
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = strip_ansi(&format!("{stdout}\n{stderr}"))
-        .lines()
-        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "│■╰▶".contains(c)))
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("unknown error")
-        .to_string();
-    Err(format!(
-        "skills {}: {detail}",
-        args.first().map_or("", |s| s)
-    ))
+    Ok((output.status.success(), text))
 }
 
 /// Installed skills: global ones plus those of the project in `cwd`.

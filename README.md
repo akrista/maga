@@ -109,6 +109,31 @@ A thin wrapper over the [`skills`](https://skills.sh) CLI (`bunx skills`, fallin
 - **Per-harness activation**: the list shows one column per harness (`AGY CLD GHC GRK OPC`); <kbd>h</kbd>/<kbd>l</kbd> pick a column and <kbd>Space</kbd> unlinks (`skills remove -a`) or relinks (`skills add <source> -a`) the skill for that harness. Relinking needs the source recorded by the CLI, so hand-made skills can be unlinked but not relinked.
 - All CLI calls run on a worker thread; the title shows the running operation.
 
+#### Skills bucket (`~/.config/maga/skills.toml`)
+
+Declare the skills you want on every harness; `maga skills` makes the machine match. Sources are `owner/repo` for the `skills` CLI (skills.sh discovers skills under a repo's top-level `skills/` dir).
+
+```toml
+# strict = true          # also flag global skills that are not listed here
+
+[[skills]]
+source = "akrista/rockery"      # owner/repo
+names = ["rockery-wiki"]        # optional filter; omit for every skill in the repo
+ref = "main"                    # optional branch, tag or commit; pinned entries are never updated
+harnesses = ["claude", "grok"]  # optional; default: every harness enabled in settings.toml
+```
+
+```bash
+maga skills check              # read-only drift report; exit 0 converged, 1 drift, 3 error
+maga skills sync               # install and link what is missing (`sync --check` = `check`)
+maga skills sync --update      # also move unpinned skills to their newest upstream commit
+maga skills update             # same as `sync --update`
+```
+
+- Drift = **missing** (not installed), **not linked** for a wanted harness, **linked but not wanted**, **outdated** (from `skills check -g`, unpinned entries only). Skills outside the bucket are reported as *unmanaged* and are never removed.
+- Everything goes through `bunx skills` / `npx -y skills` (override with `MAGA_SKILLS_CMD`); without bun or Node, maga exits 3 with a clear message. Global scope only.
+- MCP: `check_skills_bucket` (read) and `sync_skills_bucket` (needs `MAGA_MCP_MUTATIONS=1`; optional `update`). Override the file with `--skills-config`.
+
 ### Secret delivery (per harness)
 
 `~/.config/maga/.env.local` is the only place `maga` keeps secret values. When syncing, `${VAR}` references in `mcp.toml` are delivered like this (documentation checked 2026-11-27):
@@ -228,6 +253,7 @@ maga update
 | `--copilot-config <COPILOT_CONFIG>` | Override GitHub Copilot config path (`~/.copilot/mcp-config.json`) |
 | `--grok-config <GROK_CONFIG>` | Override Grok CLI config path (`~/.grok/config.toml`) |
 | `--opencode-config <OPENCODE_CONFIG>` | Override OpenCode config path (`~/.config/opencode/opencode.json`) |
+| `--skills-config <SKILLS_CONFIG>` | Override the skills bucket path (`~/.config/maga/skills.toml`) |
 | `--dump` | Print reconciled MCP server status (`✓` enabled, `○` disabled, `!` conflict) in plain text and exit (also used automatically when `stdout` is piped/non-TTY) |
 | `--check` | Verify whether canonical state and harnesses are converged without writing any files (exit 0 = converged, 1 = drift, 2 = conflict) |
 | `--sync` | Reconcile and synchronize canonical MCPs to all enabled harnesses non-interactively, failing fast on conflicts (exit 0 = synced, 2 = conflict) |
@@ -235,6 +261,7 @@ maga update
 | `check-update` (`--check-update`) | Query GitHub Releases for a newer version of `maga` and print status without modifying files |
 | `update` (`--update`) | Download the matching release archive, verify its SHA-256 checksum, and upgrade the binary in-place |
 | `--serve` | Run maga as an MCP server over stdio (JSON-RPC 2.0): agents can list, probe, drift-check, toggle and sync MCP servers conversationally |
+| `skills check` / `skills sync [--update]` / `skills update` | Verify or apply the skills bucket (`skills.toml`) through the `skills` CLI; see [Skills bucket](#skills-bucket-configmagaskillstoml) |
 
 ### Using maga as an MCP server
 
@@ -374,6 +401,8 @@ NODE_ENV = "production"
 | `set_server_harness` | yes | Force a server on, off or back to inheriting for ONE harness, then sync |
 | `install_skill` | yes | Install `owner/repo[@skill]` through the `skills` CLI (strictly validated: no URLs, paths or options) |
 | `set_skill_harness` | yes | Link or unlink an installed skill for one harness |
+| `check_skills_bucket` | | Drift between `skills.toml` and the installed skills (missing, not linked, outdated, unmanaged) |
+| `sync_skills_bucket` | yes | Install and link the bucket through the `skills` CLI (`update` also moves unpinned skills to newest upstream) |
 
 Secret **values** are never returned: endpoints, flags and URL credentials are masked, and every response is scrubbed of the values in `.env.local` and of any secret still literal in the registry. Deliberately not exposed: adding or deleting servers (it would let an agent register an arbitrary command), plugin uninstall, skill removal, guidelines and refs, self-update and settings. Those stay in the TUI.
 

@@ -14,15 +14,17 @@ use serde_json::{Value, json};
 use super::{DispatchError, available_names, conflict_brief, reconcile_from_disk};
 use crate::domain::model::{HarnessKind, parse_dotenv_str};
 use crate::domain::skills::{self, SkillScope};
+use crate::domain::skills_bucket;
 use crate::domain::storage::StoragePaths;
 
 /// Tools that change files or install software: only available with `MAGA_MCP_MUTATIONS=1`.
-pub const MUTATING: [&str; 5] = [
+pub const MUTATING: [&str; 6] = [
     "toggle_server",
     "sync",
     "set_server_harness",
     "install_skill",
     "set_skill_harness",
+    "sync_skills_bucket",
 ];
 
 pub fn is_mutating(name: &str) -> bool {
@@ -71,6 +73,11 @@ pub fn read_definitions() -> Vec<Value> {
                 "required": ["query"],
             },
         }),
+        json!({
+            "name": "check_skills_bucket",
+            "description": "Compare the user's skills bucket (skills.toml: the skills every harness should have) with what is installed: missing, not linked for a harness, linked where not wanted, outdated upstream and unmanaged skills. Read-only; checking upstream contacts GitHub through the skills CLI.",
+            "inputSchema": { "type": "object", "properties": {} },
+        }),
     ]
 }
 
@@ -115,6 +122,16 @@ pub fn write_definitions() -> Vec<Value> {
                 "required": ["name", "harness", "enabled"],
             },
         }),
+        json!({
+            "name": "sync_skills_bucket",
+            "description": "Make the harness skill directories match the user's skills bucket (skills.toml) by installing and linking what is missing through the skills CLI. Never removes skills that are not in the bucket. With update=true, first moves unpinned bucket skills to their newest upstream commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "update": { "type": "boolean", "description": "Also update outdated unpinned skills. Defaults to false." },
+                },
+            },
+        }),
     ]
 }
 
@@ -129,6 +146,8 @@ pub fn call(
         "list_plugins" => list_plugins(args, paths),
         "list_secrets" => list_secrets(paths),
         "list_skills" => list_skills(),
+        "check_skills_bucket" => check_skills_bucket(paths),
+        "sync_skills_bucket" => sync_skills_bucket(args, paths),
         "search_skills" => search_skills(args),
         "set_server_harness" => set_server_harness(args, paths),
         "install_skill" => install_skill(args, paths),
@@ -334,6 +353,44 @@ fn list_skills() -> Result<Value, DispatchError> {
         })
         .collect();
     Ok(json!({ "total": rows.len(), "skills": rows }))
+}
+
+fn report_json(report: &skills_bucket::Report) -> Value {
+    json!({
+        "in_sync": !report.is_drift(),
+        "missing": report.missing,
+        "not_linked": report.unlinked,
+        "linked_but_not_wanted": report.extra_links,
+        "outdated": report.outdated,
+        "unmanaged": report.unmanaged,
+        "strict": report.strict,
+        "upstream_check_error": report.outdated_error,
+    })
+}
+
+fn bucket_inputs(
+    paths: &StoragePaths,
+) -> Result<(skills_bucket::Bucket, Vec<HarnessKind>), DispatchError> {
+    let loaded = crate::domain::storage::LoadedConfigs::load(paths).map_err(DispatchError::Tool)?;
+    let bucket = skills_bucket::Bucket::load(&paths.skills_toml).map_err(DispatchError::Tool)?;
+    Ok((bucket, loaded.config.tools.enabled_harnesses()))
+}
+
+fn check_skills_bucket(paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let (bucket, enabled) = bucket_inputs(paths)?;
+    let report =
+        skills_bucket::check(&bucket, &enabled, &working_dir()).map_err(DispatchError::Tool)?;
+    Ok(report_json(&report))
+}
+
+fn sync_skills_bucket(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let update = args.get("update").and_then(Value::as_bool).unwrap_or(false);
+    let (bucket, enabled) = bucket_inputs(paths)?;
+    let outcome = skills_bucket::sync(&bucket, &enabled, &working_dir(), update)
+        .map_err(DispatchError::Tool)?;
+    let mut result = report_json(&outcome.report);
+    result["applied"] = json!(outcome.applied);
+    Ok(result)
 }
 
 fn search_skills(args: &Value) -> Result<Value, DispatchError> {
@@ -585,6 +642,7 @@ mod tests {
             "list_secrets",
             "list_skills",
             "search_skills",
+            "check_skills_bucket",
         ] {
             assert!(read_only.contains(&name.to_string()), "{name}");
         }
@@ -794,6 +852,56 @@ mod tests {
             json!({ "name": "docs", "harness": "grok", "state": "maybe" }),
         );
         assert!(e3 && m3.contains("'state'"), "{m3}");
+    }
+
+    #[test]
+    fn bucket_tools_report_drift_and_sync_only_when_mutations_are_on() {
+        let (_dir, paths) = setup(REGISTRY);
+        let (is_error, text) = call(&paths, false, "check_skills_bucket", json!({}));
+        assert!(is_error && text.contains("skills.toml"), "{text}");
+
+        std::fs::write(
+            &paths.skills_toml,
+            "[[skills]]\nsource = \"o/r\"\nnames = [\"tui-design\"]\nharnesses = [\"claude\", \"grok\"]\n",
+        )
+        .unwrap();
+        let calls: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+        let log = Rc::clone(&calls);
+        test_support::install(move |args| {
+            log.borrow_mut().push(args.to_vec());
+            match args.first().map(String::as_str) {
+                Some("ls") if args.iter().any(|a| a == "-g") => Ok(r#"[{"name":"tui-design",
+                    "path":"/p","scope":"global","agents":["Claude Code"],"source":"o/r"}]"#
+                    .to_string()),
+                Some("ls") => Ok("[]".to_string()),
+                Some("check") => Ok("↑ tui-design has an update\n".to_string()),
+                _ => Ok(String::new()),
+            }
+        });
+
+        let report = parsed(&paths, false, "check_skills_bucket", json!({}));
+        assert_eq!(report["in_sync"], false);
+        assert_eq!(report["not_linked"], json!(["tui-design@grok"]));
+        assert_eq!(report["outdated"], json!(["tui-design"]));
+
+        let (hidden, text) = call(&paths, false, "sync_skills_bucket", json!({}));
+        assert!(hidden && text.contains("read-only"), "{text}");
+        let done = parsed(
+            &paths,
+            true,
+            "sync_skills_bucket",
+            json!({ "update": true }),
+        );
+        assert_eq!(done["applied"].as_array().unwrap().len(), 2);
+        let ran = calls.borrow();
+        assert!(
+            ran.iter()
+                .any(|a| a[0] == "update" && a.contains(&"tui-design".into()))
+        );
+        assert!(
+            ran.iter()
+                .any(|a| a[0] == "add" && a.contains(&"grok".into()))
+        );
     }
 
     #[test]

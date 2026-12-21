@@ -4988,6 +4988,7 @@ mod tests {
             plugins_toml: dir.path().join("plugins.toml"),
             profiles_toml: dir.path().join("profiles.toml"),
             refs_toml: dir.path().join("refs.toml"),
+            skills_toml: dir.path().join("skills.toml"),
             refs_cache_dir: dir.path().join("refs"),
             agy_json: dir.path().join("mcp_config.json"),
             claude_json: dir.path().join(".claude.json"),

@@ -1400,7 +1400,8 @@ mod wiki_write_tests {
             "{text}"
         );
 
-        let rules = include_str!("../../README.md");
+        // CI on Windows checks files out with CRLF line endings.
+        let rules = include_str!("../../README.md").replace("\r\n", "\n");
         let start = rules.find("```toml\n# .maga/wiki.toml").unwrap() + 8;
         std::fs::create_dir_all(vault.join(".maga")).unwrap();
         std::fs::write(

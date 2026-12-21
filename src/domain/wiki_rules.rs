@@ -1005,10 +1005,12 @@ mod tests {
 
     /// The copy-paste example of the README, so the docs cannot rot.
     fn readme_example() -> String {
-        let start = README
+        // CI on Windows checks files out with CRLF line endings.
+        let readme = README.replace("\r\n", "\n");
+        let start = readme
             .find("```toml\n# .maga/wiki.toml")
             .expect("README example");
-        let body = &README[start + "```toml\n".len()..];
+        let body = &readme[start + "```toml\n".len()..];
         body[..body.find("\n```").unwrap()].to_string()
     }
 

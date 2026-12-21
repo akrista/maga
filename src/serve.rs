@@ -217,7 +217,11 @@ fn tools_call(
     match outcome {
         Ok(value) => Ok(tool_text(
             scrub(
-                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()),
+                match value {
+                    // Plain text results (wiki_describe) are not JSON-quoted.
+                    Value::String(text) => text,
+                    other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| "{}".into()),
+                },
                 paths,
             ),
             false,

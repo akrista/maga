@@ -202,8 +202,102 @@ embed = true              # default
 | `maga wiki check [name]` | Read-only: path and git repo, branch, ahead/behind (as of the last fetch, no fetch is done), qmd installed, collection registered for the right folder, index stale versus the files (count and modification times), embeddings pending |
 | `maga wiki sync [name] [--pull]` | Optional `git pull --ff-only` (skipped unless the work tree is clean), register the collection if missing, `qmd update`, then `qmd embed` when `embed` is on and documents are pending. `--check` = `check` |
 | `maga wiki clone <name>` | `git clone` the `remote` into `path` (refuses a non-empty folder) |
+| `maga wiki describe <name>` / `rules-check <name>` | See "Wiki rules" below |
 
-Exit codes as `maga skills check`: 0 converged, 1 drift, 3 error. The index age is read from qmd's SQLite file (`INDEX_PATH`, else `$XDG_CACHE_HOME/qmd/index.sqlite`). MCP: `check_wikis` (read), `sync_wikis` (needs `MAGA_MCP_MUTATIONS=1`; optional `name`, `pull`). Writing notes is not implemented yet.
+Exit codes as `maga skills check`: 0 converged, 1 drift, 3 error. The index age is read from qmd's SQLite file (`INDEX_PATH`, else `$XDG_CACHE_HOME/qmd/index.sqlite`). MCP: `check_wikis` (read), `sync_wikis` (needs `MAGA_MCP_MUTATIONS=1`; optional `name`, `pull`). Writing notes: see below.
+
+#### Wiki rules: letting agents write notes (`.maga/wiki.toml`)
+
+Agents in any project can create notes in a registered wiki through MCP without loading the vault's skills: the conventions live **in the vault**, in a committed `<wiki path>/.maga/wiki.toml`, and maga enforces them. Without that file the write tools fail with instructions to create it; reads (`check_wikis`, `wiki_describe`) never need writing rights.
+
+| Section | Keys |
+| :--- | :--- |
+| `[privacy]` (required) | `private_root`: folder (relative to the wiki path) whose content is private. A note **outside** it may not link to or mention `private/` paths (`content/private/...` or `private/...`): the write is refused. `forbidden_write_roots`: folders never written. Everything must stay inside `content_dir`; hidden folders are refused |
+| `[[types]]` | `name` (lowercase-hyphens), `description` (one line), `public_dir` and/or `private_dir` (folder templates), `filename` (default `{slug}`, no extension), `default_visibility` (`public`/`private`; default private if `private_dir` exists), `required_frontmatter` (list), `template` (frontmatter defaults; the agent's `fields` win), `append_only` (an existing note only gets the body appended, never replaced) |
+| `[log]` | `path` (under `private_root`), `format` (default `## [{date}] {kind} | {title}`) |
+
+Placeholders: `{yyyy}` `{mm}` `{dd}` `{date}` come from `fields.date` (default today); `{slug}` from `fields.slug` or the title; `{category}` and `{entity}` must be passed in `fields`. Every substituted part must be lowercase letters, digits and hyphens, so `..`, slashes, dots, spaces and Windows reserved names cannot get into a path. Writes also refuse symlinked folders and any path whose canonical form leaves the content dir; the file is written atomically, never over an existing note unless `overwrite=true`.
+
+```toml
+# .maga/wiki.toml  (a Rockery-like vault)
+[privacy]
+private_root = "content/private"
+forbidden_write_roots = ["content/skills", "content/quartz-docs"]
+
+[log]
+path = "content/private/log.md"
+format = "## [{date}] {kind} | {title}"
+
+[[types]]
+name = "topic"
+description = "Deep-dive reference note (man-page style)"
+public_dir = "content/topics/{category}"
+required_frontmatter = ["title", "date", "tags"]
+
+[types.template]
+date = "{date}"
+tags = []
+
+[[types]]
+name = "daily"
+description = "Learning log of one day; a second entry the same day is appended"
+public_dir = "content/daily/{yyyy}/{mm}"
+private_dir = "content/private/daily/{yyyy}/{mm}"
+filename = "{date}-{slug}"
+default_visibility = "private"
+required_frontmatter = ["title", "date", "tags"]
+append_only = true
+
+[types.template]
+date = "{date}"
+tags = []
+
+[[types]]
+name = "idea"
+description = "Half-baked concept or brainstorm"
+public_dir = "content/ideas"
+private_dir = "content/private/ideas"
+default_visibility = "private"
+required_frontmatter = ["title", "date", "tags"]
+
+[types.template]
+date = "{date}"
+tags = []
+
+[[types]]
+name = "project"
+description = "Long-form documentation of a sustained project"
+public_dir = "content/projects/{slug}"
+private_dir = "content/private/projects/{slug}"
+filename = "index"
+default_visibility = "private"
+required_frontmatter = ["title", "date", "tags"]
+
+[types.template]
+date = "{date}"
+tags = []
+
+[[types]]
+name = "task"
+description = "Tracked task; status is active, pending, blocked or done"
+public_dir = "content/tasks/{entity}"
+private_dir = "content/private/tasks/{entity}"
+default_visibility = "private"
+required_frontmatter = ["title", "status", "tags"]
+
+[types.template]
+status = "pending"
+tags = []
+```
+
+| Command / tool | |
+| :--- | :--- |
+| `maga wiki describe <name>` / MCP `wiki_describe` (read) | The layout an agent needs, under about 60 lines: types, where each goes, required frontmatter, privacy rules, log |
+| `maga wiki rules-check <name>` | Read-only: validates the rules file and lists existing notes outside `private_root` that mention private paths (exit 1 if any) |
+| MCP `wiki_write_note` (`wiki`, `type`, `title`, `body`; optional `fields`, `visibility`, `overwrite`) | Computes the path from the type, validates, writes atomically, returns the path. Needs `MAGA_MCP_MUTATIONS=1` |
+| MCP `wiki_append_log` (`wiki`, `kind`, `title`, `details`) | Appends an entry to the private log. Needs `MAGA_MCP_MUTATIONS=1` |
+
+After a write maga runs `qmd update` if `qmd` is installed and the wiki's collection is registered (never `qmd embed`; `maga wiki sync` does that). Otherwise the result says the index is stale. Maga never commits, pushes or pulls: you review the git diff.
 
 ### Dependency check (`maga doctor`)
 
@@ -479,6 +573,9 @@ NODE_ENV = "production"
 | `check_skills_bucket` | | Drift between `skills.toml` and the installed skills (missing, not linked, outdated, unmanaged) |
 | `check_wikis` | | LLM wiki health: git state, qmd collection, stale index, pending embeddings |
 | `sync_wikis` | yes | Register the qmd collection, `qmd update`/`embed` (optional `pull`: fast-forward only, clean tree only) |
+| `wiki_describe` | | Layout and rules of a wiki from its committed `.maga/wiki.toml` |
+| `wiki_write_note` | yes | Create or append a note in a wiki under the vault rules |
+| `wiki_append_log` | yes | Append to the wiki's private log |
 | `doctor` | | Which of git, bun/npx, the skills CLI, qmd, pandoc, defuddle and enabled MCP server commands are missing |
 | `sync_skills_bucket` | yes | Install and link the bucket through the `skills` CLI (`update` also moves unpinned skills to newest upstream) |
 

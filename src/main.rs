@@ -182,6 +182,12 @@ enum WikiAction {
     },
     /// `git clone` the wiki's `remote` into its `path`.
     Clone { name: String },
+    /// Print the vault's note types, locations and rules (from `.maga/wiki.toml`), as an agent
+    /// sees them through `wiki_describe`.
+    Describe { name: String },
+    /// Validate `.maga/wiki.toml` and list existing public notes that mention private paths.
+    /// Read-only; exit 1 when anything is wrong.
+    RulesCheck { name: String },
 }
 
 /// `maga project` actions. Exit codes: 0 converged, 1 drift, 3 error.
@@ -838,9 +844,21 @@ fn run_doctor_command(paths: &StoragePaths) -> i32 {
     }
 }
 
+/// Loads wiki `name`'s rules and applies `f` to them.
+fn wiki_rules_for<R>(
+    registry: &domain::wiki::WikisRegistry,
+    name: &str,
+    f: impl FnOnce(&domain::wiki_rules::Rules, &domain::wiki::WikiEntry) -> R,
+) -> Result<R, String> {
+    let entry = registry.select(Some(name))?.remove(0).1;
+    let rules = domain::wiki_rules::Rules::load(name, entry)?;
+    Ok(f(&rules, entry))
+}
+
 /// `maga wiki ...`: returns the process exit code.
 fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
     use crate::domain::wiki::{self, WikiEntry, WikisRegistry};
+    use crate::domain::wiki_rules;
     let fail = |e: String| {
         eprintln!("\x1b[1;31m✗ maga wiki:\x1b[0m {e}");
         3
@@ -907,6 +925,47 @@ fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
                         file.display()
                     );
                     0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        WikiAction::Describe { name } => {
+            match wiki_rules_for(&registry, &name, |rules, entry| {
+                rules.describe(&name, entry)
+            }) {
+                Ok(text) => {
+                    println!("{text}");
+                    0
+                }
+                Err(e) => fail(e),
+            }
+        }
+        WikiAction::RulesCheck { name } => {
+            match wiki_rules_for(&registry, &name, |rules, entry| {
+                let problems = rules.validate(entry);
+                let leaks = if problems.is_empty() {
+                    wiki_rules::existing_leaks(entry, rules).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (problems, leaks)
+            }) {
+                Ok((problems, leaks)) => {
+                    for p in &problems {
+                        println!("\x1b[1;31m✗\x1b[0m rules: {p}");
+                    }
+                    for l in leaks.iter().take(100) {
+                        println!("\x1b[1;31m✗\x1b[0m leak: {l}");
+                    }
+                    if leaks.len() > 100 {
+                        println!("  ... and {} more", leaks.len() - 100);
+                    }
+                    if problems.is_empty() && leaks.is_empty() {
+                        println!(
+                            "\x1b[1;32m✓\x1b[0m rules valid, no public note mentions private paths"
+                        );
+                    }
+                    i32::from(!problems.is_empty() || !leaks.is_empty())
                 }
                 Err(e) => fail(e),
             }

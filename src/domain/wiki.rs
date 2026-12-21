@@ -233,6 +233,16 @@ fn run(program: &Path, args: &[&str], cwd: &Path) -> Result<String, String> {
     }
 }
 
+pub fn run_program(program: &Path, args: &[&str], cwd: &Path) -> Result<String, String> {
+    run(program, args, cwd)
+}
+
+/// Whether `collection` shows up in `qmd collection list` (run with the given qmd).
+pub fn collection_listed(qmd: &Path, root: &Path, collection: &str) -> Result<bool, String> {
+    let list = run(qmd, &["collection", "list"], root)?;
+    Ok(collection_block(&list, collection).is_some())
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let git = which("git").ok_or("git not found on PATH")?;
     run(&git, args, root).map(|s| s.trim().to_string())

@@ -17,10 +17,10 @@ use crate::domain::project;
 use crate::domain::skills::{self, SkillScope};
 use crate::domain::skills_bucket;
 use crate::domain::storage::StoragePaths;
-use crate::domain::{doctor, wiki};
+use crate::domain::{doctor, wiki, wiki_rules};
 
 /// Tools that change files or install software: only available with `MAGA_MCP_MUTATIONS=1`.
-pub const MUTATING: [&str; 9] = [
+pub const MUTATING: [&str; 11] = [
     "toggle_server",
     "sync",
     "set_server_harness",
@@ -30,6 +30,8 @@ pub const MUTATING: [&str; 9] = [
     "sync_project",
     "init_project",
     "sync_wikis",
+    "wiki_write_note",
+    "wiki_append_log",
 ];
 
 pub fn is_mutating(name: &str) -> bool {
@@ -91,6 +93,15 @@ pub fn read_definitions() -> Vec<Value> {
                 "properties": {
                     "name": { "type": "string", "description": "Wiki name. Defaults to all wikis." },
                 },
+            },
+        }),
+        json!({
+            "name": "wiki_describe",
+            "description": "Compact layout of a registered wiki, from the rules file committed in the vault (.maga/wiki.toml): note types, where each goes (public/private), required frontmatter, privacy rules and the log. Call it once before wiki_write_note; it replaces loading the vault's skills. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "wiki": { "type": "string", "description": "Wiki name from wikis.toml." } },
+                "required": ["wiki"],
             },
         }),
         json!({
@@ -169,6 +180,37 @@ pub fn write_definitions() -> Vec<Value> {
             },
         }),
         json!({
+            "name": "wiki_write_note",
+            "description": "Create (or, for append-only types, append to) a note in a registered wiki. The path comes from the note type in the vault's rules file (see wiki_describe); maga validates names, required frontmatter, the private-link rule and that the path stays inside the wiki, writes atomically and runs `qmd update` if qmd is installed. Never commits or pushes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wiki": { "type": "string", "description": "Wiki name from wikis.toml." },
+                    "type": { "type": "string", "description": "Note type from wiki_describe." },
+                    "title": { "type": "string", "description": "One-line title (also the frontmatter title and the default slug)." },
+                    "fields": { "type": "object", "description": "Frontmatter values (scalars or lists of scalars) and path parts: date (YYYY-MM-DD), slug, category, entity." },
+                    "body": { "type": "string", "description": "Markdown body, without frontmatter." },
+                    "visibility": { "type": "string", "enum": ["public", "private"], "description": "Defaults to the type's default (private if unsure)." },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing note. Defaults to false; never allowed for append-only types." },
+                },
+                "required": ["wiki", "type", "title", "body"],
+            },
+        }),
+        json!({
+            "name": "wiki_append_log",
+            "description": "Append an entry to the wiki's private append-only log with the format from its rules file (default `## [YYYY-MM-DD] <kind> | <title>` followed by the details).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wiki": { "type": "string", "description": "Wiki name from wikis.toml." },
+                    "kind": { "type": "string", "description": "Lowercase kind, e.g. ingest, query, lint." },
+                    "title": { "type": "string", "description": "One-line title." },
+                    "details": { "type": "string", "description": "Markdown lines below the heading, e.g. the pages touched." },
+                },
+                "required": ["wiki", "kind", "title", "details"],
+            },
+        }),
+        json!({
             "name": "sync_project",
             "description": "Make the project in the server's working directory match .maga/project.toml: write each harness's project-level MCP file (references only, never secret values; entries maga does not own are kept), git-ignore those files, and install/link project skills through the skills CLI (refreshing skills-lock.json). With update=true, first moves unpinned project skills to their newest upstream commit.",
             "inputSchema": {
@@ -207,6 +249,9 @@ pub fn call(
         "check_project" => check_project(paths),
         "check_wikis" => check_wikis(args, paths),
         "sync_wikis" => sync_wikis(args, paths),
+        "wiki_describe" => wiki_describe(args, paths),
+        "wiki_write_note" => wiki_write_note(args, paths),
+        "wiki_append_log" => wiki_append_log(args, paths),
         "doctor" => doctor(paths),
         "sync_project" => sync_project(args, paths),
         "init_project" => init_project(args, paths),
@@ -510,6 +555,98 @@ fn sync_wikis(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError
         wikis.push(json);
     }
     Ok(json!({ "total": wikis.len(), "wikis": wikis }))
+}
+
+/// The wiki entry and its committed rules (both errors are tool errors with a next step).
+fn wiki_with_rules(
+    args: &Value,
+    tool: &str,
+    paths: &StoragePaths,
+) -> Result<(String, wiki::WikiEntry, wiki_rules::Rules), DispatchError> {
+    let name = str_arg(args, "wiki", tool)?;
+    let registry =
+        wiki::WikisRegistry::load(&wiki::wikis_path(paths)).map_err(DispatchError::Tool)?;
+    let entry = registry
+        .select(Some(name))
+        .map_err(DispatchError::Tool)?
+        .remove(0)
+        .1
+        .clone();
+    let rules = wiki_rules::Rules::load(name, &entry).map_err(DispatchError::Tool)?;
+    Ok((name.to_string(), entry, rules))
+}
+
+fn wiki_describe(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let (name, entry, rules) = wiki_with_rules(args, "wiki_describe", paths)?;
+    let mut text = rules.describe(&name, &entry);
+    let problems = rules.validate(&entry);
+    if !problems.is_empty() {
+        text.push_str(&format!(
+            "\nWARNING: the rules file has problems and writes will be refused: {}",
+            problems.join("; ")
+        ));
+    }
+    Ok(Value::String(text))
+}
+
+fn wiki_write_note(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let (name, entry, rules) = wiki_with_rules(args, "wiki_write_note", paths)?;
+    let empty = serde_json::Map::new();
+    let fields = match args.get("fields") {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(invalid("wiki_write_note 'fields' must be an object")),
+    };
+    let body = args
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("wiki_write_note requires a string 'body' argument"))?;
+    let today = wiki_rules::today();
+    let outcome = wiki_rules::write_note(
+        &entry,
+        &rules,
+        &wiki_rules::NoteRequest {
+            kind: str_arg(args, "type", "wiki_write_note")?,
+            title: str_arg(args, "title", "wiki_write_note")?,
+            fields,
+            body,
+            visibility: args.get("visibility").and_then(Value::as_str),
+            overwrite: args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            today: &today,
+        },
+    )
+    .map_err(DispatchError::Tool)?;
+    Ok(wiki_outcome_json(&name, &entry, &outcome))
+}
+
+fn wiki_append_log(args: &Value, paths: &StoragePaths) -> Result<Value, DispatchError> {
+    let (name, entry, rules) = wiki_with_rules(args, "wiki_append_log", paths)?;
+    let details = args
+        .get("details")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("wiki_append_log requires a string 'details' argument"))?;
+    let outcome = wiki_rules::append_log(
+        &entry,
+        &rules,
+        str_arg(args, "kind", "wiki_append_log")?,
+        str_arg(args, "title", "wiki_append_log")?,
+        details,
+        &wiki_rules::today(),
+    )
+    .map_err(DispatchError::Tool)?;
+    Ok(wiki_outcome_json(&name, &entry, &outcome))
+}
+
+fn wiki_outcome_json(name: &str, entry: &wiki::WikiEntry, out: &wiki_rules::WriteOutcome) -> Value {
+    json!({
+        "action": out.action,
+        "path": out.path.to_string_lossy(),
+        "relative_path": out.relative,
+        "index": wiki_rules::refresh_index(name, entry),
+    })
 }
 
 fn doctor(paths: &StoragePaths) -> Result<Value, DispatchError> {
@@ -1218,5 +1355,91 @@ mod tests {
             json!({ "name": "ghost", "harness": "grok", "enabled": true }),
         );
         assert!(e && m.contains("not installed"), "{m}");
+    }
+}
+
+#[cfg(test)]
+mod wiki_write_tests {
+    use super::*;
+    use crate::serve::handle_frame;
+
+    fn call(paths: &StoragePaths, mutations: bool, name: &str, args: Value) -> (bool, String) {
+        let frame = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": args },
+        });
+        let r = handle_frame(&frame.to_string(), mutations, paths).expect("a response");
+        (
+            r["result"]["isError"].as_bool().unwrap_or(true),
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn describe_and_writes_go_through_the_rules_file_and_the_mutation_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::in_dir(&dir.path().join("cfg"));
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(vault.join("content/private")).unwrap();
+        std::fs::create_dir_all(paths.refs_toml.parent().unwrap()).unwrap();
+        let toml_path = vault.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            wiki::wikis_path(&paths),
+            format!("[wikis.rockery]\npath = \"{toml_path}\"\n"),
+        )
+        .unwrap();
+        let note =
+            json!({ "wiki": "rockery", "type": "idea", "title": "Hello World", "body": "text" });
+
+        let (err, text) = call(&paths, true, "wiki_describe", json!({ "wiki": "rockery" }));
+        assert!(
+            err && text.contains("no rules file") && text.contains("[privacy]"),
+            "{text}"
+        );
+
+        let rules = include_str!("../../README.md");
+        let start = rules.find("```toml\n# .maga/wiki.toml").unwrap() + 8;
+        std::fs::create_dir_all(vault.join(".maga")).unwrap();
+        std::fs::write(
+            vault.join(".maga/wiki.toml"),
+            &rules[start..start + rules[start..].find("\n```").unwrap()],
+        )
+        .unwrap();
+
+        let (err, text) = call(&paths, false, "wiki_describe", json!({ "wiki": "rockery" }));
+        assert!(
+            !err && text.starts_with("Wiki 'rockery'") && text.lines().count() < 60,
+            "{text}"
+        );
+
+        let (err, text) = call(&paths, false, "wiki_write_note", note.clone());
+        assert!(err && text.contains("read-only"), "{text}");
+        assert!(!vault.join("content/private/ideas").exists());
+
+        let (err, text) = call(&paths, true, "wiki_write_note", note.clone());
+        assert!(!err, "{text}");
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["relative_path"], "content/private/ideas/hello-world.md");
+        assert!(
+            out["index"]
+                .as_str()
+                .unwrap()
+                .contains("qmd is not installed")
+        );
+        assert!(vault.join("content/private/ideas/hello-world.md").is_file());
+
+        let (err, text) = call(&paths, true, "wiki_write_note", note);
+        assert!(err && text.contains("already exists"), "{text}");
+        let (err, _) = call(
+            &paths,
+            true,
+            "wiki_append_log",
+            json!({ "wiki": "rockery", "kind": "ingest", "title": "Hello", "details": "- one" }),
+        );
+        assert!(!err);
+        assert!(vault.join("content/private/log.md").is_file());
     }
 }

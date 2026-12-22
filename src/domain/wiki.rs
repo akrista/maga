@@ -419,8 +419,20 @@ fn same_dir(a: &str, b: &Path) -> bool {
     norm(Path::new(a)) == norm(b)
 }
 
-/// Modification times of the `.md` files under `dir` (hidden folders and `node_modules` skipped).
-fn scan_markdown(dir: &Path) -> Vec<SystemTime> {
+/// File extensions a mask selects: `**/*.md` -> [md], `**/*.{md,mdx}` -> [md, mdx].
+fn mask_extensions(mask: &str) -> Vec<String> {
+    let tail = mask.rsplit_once("*.").map_or(mask, |(_, t)| t);
+    tail.trim_matches(['{', '}'])
+        .split(',')
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+/// Modification times of the files matching `mask` under `dir` (hidden folders and
+/// `node_modules` skipped).
+fn scan_markdown(dir: &Path, mask: &str) -> Vec<SystemTime> {
+    let extensions = mask_extensions(mask);
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -435,7 +447,7 @@ fn scan_markdown(dir: &Path) -> Vec<SystemTime> {
                 if !name.starts_with('.') && name != "node_modules" {
                     stack.push(path);
                 }
-            } else if name.ends_with(".md")
+            } else if extensions.iter().any(|e| name.ends_with(&format!(".{e}")))
                 && let Ok(modified) = meta.modified()
             {
                 found.push(modified);
@@ -627,7 +639,7 @@ pub fn check(name: &str, entry: &WikiEntry) -> WikiReport {
         );
         return report;
     }
-    let files = scan_markdown(&content);
+    let files = scan_markdown(&content, entry.mask.as_deref().unwrap_or(MASK));
     qmd_checks(&mut report, name, entry, &root, &files);
     report
 }
@@ -817,6 +829,12 @@ mod tests {
     use super::*;
 
     const LIST: &str = "Collections (2):\n\nrockery (qmd://rockery/)\n  Pattern:  **/*.md\n  Files:    12\n  Path:     /v/content\n\nother (qmd://other/)\n  Files:    3\n";
+
+    #[test]
+    fn mask_extensions_reads_single_and_braced_masks() {
+        assert_eq!(mask_extensions("**/*.md"), ["md"]);
+        assert_eq!(mask_extensions("**/*.{md,mdx}"), ["md", "mdx"]);
+    }
 
     #[test]
     fn registry_roundtrips_and_validates() {

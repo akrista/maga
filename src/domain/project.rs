@@ -50,6 +50,10 @@ pub struct ProjectConfig {
     pub harnesses: BTreeMap<String, bool>,
     #[serde(default)]
     pub skills: Vec<BucketEntry>,
+    /// Names of the wikis (`wikis.toml`) worth searching in this project. A hint for agents:
+    /// `check` only reports names that are not registered, `sync` ignores it.
+    #[serde(default)]
+    pub wikis: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -118,6 +122,8 @@ pub struct Inputs<'a> {
     pub exe: &'a str,
     /// Claude Code's global `~/.claude.json`, where it keeps per-project MCP state.
     pub claude_json: &'a Path,
+    /// Names registered in `wikis.toml`.
+    pub wikis: &'a BTreeSet<String>,
 }
 
 /// `owner/repo[@skill][#ref]` as used by profile `skills` lists.
@@ -847,7 +853,19 @@ pub fn check(
     let resolved = resolve(project, inputs)?;
     let plans = plan_files(root, &resolved, inputs)?;
     let claude = plan_claude(root, &resolved, &plans, inputs)?;
-    let (mcp, not_ignored, notes) = mcp_report(root, &plans, claude.as_ref());
+    let (mcp, not_ignored, mut notes) = mcp_report(root, &plans, claude.as_ref());
+    let unknown: Vec<&str> = project
+        .wikis
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !inputs.wikis.contains(*w))
+        .collect();
+    if !unknown.is_empty() {
+        notes.push(format!(
+            "wikis not registered in wikis.toml: {}",
+            unknown.join(", ")
+        ));
+    }
     Ok(ProjectReport {
         skills: skills_report(root, &resolved)?,
         mcp,
@@ -1037,7 +1055,26 @@ mod tests {
             enabled: &HarnessKind::ALL,
             exe: "/bin/maga",
             claude_json: Path::new("/nonexistent/.claude.json"),
+            wikis: wikis(),
         }
+    }
+
+    fn wikis() -> &'static BTreeSet<String> {
+        static WIKIS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+        WIKIS.get_or_init(|| BTreeSet::from(["rockery".to_string()]))
+    }
+
+    #[test]
+    fn check_reports_wikis_that_are_not_registered_without_calling_it_drift() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectConfig::parse("wikis = ['rockery', 'ghost']\n").unwrap();
+        let report = check(dir.path(), &project, &inputs(&reg, &prof)).unwrap();
+        assert_eq!(
+            report.notes,
+            vec!["wikis not registered in wikis.toml: ghost".to_string()]
+        );
+        assert!(!report.is_drift());
     }
 
     #[test]

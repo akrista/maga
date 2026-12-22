@@ -87,7 +87,7 @@ pub fn read_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "check_wikis",
-            "description": "Check the LLM wikis registered in wikis.toml (markdown vaults indexed by qmd): local path and git repo, branch and ahead/behind as of the last fetch, qmd installed, collection registered for the right folder, index stale versus the files on disk, embeddings pending. Read-only.",
+            "description": "Check the LLM wikis registered in wikis.toml (markdown vaults and cache-managed reference repositories, indexed by qmd): local path and git repo, branch and ahead/behind as of the last fetch, qmd installed, collection registered for the right folder, index stale versus the files on disk, embeddings pending. Read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -170,7 +170,7 @@ pub fn write_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "sync_wikis",
-            "description": "Bring LLM wikis up to date: register the qmd collection if missing, run qmd update and, when the wiki embeds and documents are pending, qmd embed. With pull=true first run git pull --ff-only, only if the working tree is clean. Never edits notes and never clones.",
+            "description": "Bring LLM wikis up to date: register the qmd collection if missing, run qmd update and, when the wiki embeds and documents are pending, qmd embed. With pull=true first run git pull --ff-only, only if the working tree is clean. Never edits notes. Cache-managed reference repositories (no path) are cloned or refreshed first and kept out of unscoped qmd queries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -522,8 +522,7 @@ fn wiki_report_json(report: &wiki::WikiReport) -> Value {
 }
 
 fn load_wikis(args: &Value, paths: &StoragePaths) -> Result<wiki::WikisRegistry, DispatchError> {
-    let registry =
-        wiki::WikisRegistry::load(&wiki::wikis_path(paths)).map_err(DispatchError::Tool)?;
+    let registry = wiki::load_registry(paths).map_err(DispatchError::Tool)?;
     if let Some(name) = args.get("name").and_then(Value::as_str) {
         registry.select(Some(name)).map_err(DispatchError::Tool)?;
     }
@@ -564,8 +563,7 @@ fn wiki_with_rules(
     paths: &StoragePaths,
 ) -> Result<(String, wiki::WikiEntry, wiki_rules::Rules), DispatchError> {
     let name = str_arg(args, "wiki", tool)?;
-    let registry =
-        wiki::WikisRegistry::load(&wiki::wikis_path(paths)).map_err(DispatchError::Tool)?;
+    let registry = wiki::load_registry(paths).map_err(DispatchError::Tool)?;
     let entry = registry
         .select(Some(name))
         .map_err(DispatchError::Tool)?
@@ -693,12 +691,14 @@ fn with_project<R>(
         .into_owned();
     let enabled = loaded.config.tools.enabled_harnesses();
     let claude_json = paths.effective_claude_path(&loaded.config);
+    let wikis = wiki::registered_names(paths).map_err(DispatchError::Tool)?;
     let inputs = project::Inputs {
         registry: &loaded.mcp.mcps,
         profiles: &loaded.profiles,
         enabled: &enabled,
         exe: &exe,
         claude_json: &claude_json,
+        wikis: &wikis,
     };
     let cwd = working_dir();
     if !need_project {
@@ -1442,5 +1442,41 @@ mod wiki_write_tests {
         );
         assert!(!err);
         assert!(vault.join("content/private/log.md").is_file());
+    }
+
+    #[test]
+    fn a_reference_repository_refuses_every_write_even_with_rules_in_its_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::in_dir(&dir.path().join("cfg"));
+        std::fs::create_dir_all(paths.refs_toml.parent().unwrap()).unwrap();
+        std::fs::write(
+            wiki::wikis_path(&paths),
+            "[wikis.pangolin]\nremote = \"https://example.invalid/docs.git\"\n",
+        )
+        .unwrap();
+        // The cloned repository carries a rules file of its own: it must not count.
+        let clone = paths.refs_cache_dir.join("pangolin");
+        std::fs::create_dir_all(clone.join(".maga")).unwrap();
+        std::fs::write(
+            clone.join(".maga/wiki.toml"),
+            "[privacy]\nprivate_root = 'p'\n",
+        )
+        .unwrap();
+        let note = json!({ "wiki": "pangolin", "type": "idea", "title": "Hello", "body": "text" });
+        for (tool, args) in [
+            ("wiki_write_note", note),
+            (
+                "wiki_append_log",
+                json!({ "wiki": "pangolin", "kind": "k", "title": "t", "details": "d" }),
+            ),
+            ("wiki_describe", json!({ "wiki": "pangolin" })),
+        ] {
+            let (err, text) = call(&paths, true, tool, args);
+            assert!(
+                err && text.contains("read-only reference"),
+                "{tool}: {text}"
+            );
+        }
+        assert!(!clone.join("content").exists());
     }
 }

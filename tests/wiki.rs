@@ -304,3 +304,125 @@ fn check_reports_behind_and_sync_pull_fast_forwards_only_a_clean_tree() {
     assert!(out.contains("ran: git pull --ff-only"), "{out}");
     assert!(clone.join("content/new.md").exists());
 }
+
+/// An origin repo on `main` (`doc.md` = `v1`) and a fake qmd that knows `collection show` and
+/// `collection exclude`, remembering the exclusion in `$FAKE_DIR/excluded`.
+fn reference_env() -> (Env, PathBuf) {
+    let env = Env::new();
+    let origin = env.path("origin");
+    fs::create_dir_all(&origin).unwrap();
+    fs::write(origin.join("doc.md"), "v1").unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "v1"]);
+    fake_tool(
+        &env.bin(),
+        "qmd",
+        "echo \"$@\" >> \"$FAKE_DIR/calls.log\"\n\
+         case \"$1 $2\" in\n\
+           \"collection list\") echo 'Collections (0):';;\n\
+           \"collection show\") if [ -f \"$FAKE_DIR/excluded\" ]; then echo '  Include:  no'; else echo '  Include:  yes (default)'; fi;;\n\
+           \"collection exclude\") touch \"$FAKE_DIR/excluded\";;\n\
+           \"status \") echo '  Pending:  0 need embedding';;\n\
+         esac",
+        "echo %*>> \"%FAKE_DIR%\\calls.log\"\r\n\
+         if \"%1\"==\"collection\" if \"%2\"==\"list\" echo Collections (0): & exit /b 0\r\n\
+         if \"%1\"==\"collection\" if \"%2\"==\"show\" goto show\r\n\
+         if \"%1\"==\"collection\" if \"%2\"==\"exclude\" echo.>\"%FAKE_DIR%\\excluded\" & exit /b 0\r\n\
+         if \"%1\"==\"status\" echo   Pending:  0 need embedding & exit /b 0\r\n\
+         exit /b 0\r\n\
+         :show\r\n\
+         if exist \"%FAKE_DIR%\\excluded\" (echo   Include:  no) else (echo   Include:  yes)\r\n\
+         exit /b 0",
+    );
+    (env, origin)
+}
+
+#[test]
+fn a_reference_repository_is_cloned_updated_and_kept_out_of_default_queries() {
+    let (env, origin) = reference_env();
+    let remote = origin.to_string_lossy().into_owned();
+    let run = |args: &[&str]| {
+        let out = env.run(PathMode::Inherit, args);
+        let (o, e) = text(&out);
+        (out.status.code(), o, e)
+    };
+    let (code, out, err) = run(&[
+        "wiki",
+        "add",
+        "docs",
+        "--remote",
+        &remote,
+        "--branch",
+        "main",
+        "--description",
+        "Docs",
+    ]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let clone = env.path(".local/share/maga/refs/docs");
+    let calls = || fs::read_to_string(env.path("calls.log")).unwrap_or_default();
+
+    let (code, out, err) = run(&["wiki", "sync", "docs"]);
+    assert_ne!(code, Some(3), "{out}{err}");
+    assert_eq!(fs::read_to_string(clone.join("doc.md")).unwrap(), "v1");
+    let c = calls();
+    assert!(c.contains("collection add"), "{c}");
+    assert!(c.contains("--name docs"), "{c}");
+    assert!(c.contains("collection exclude docs"), "{c}");
+
+    // The remote's history is rewritten: the next sync follows it. Excluding is not repeated.
+    fs::write(origin.join("doc.md"), "v2").unwrap();
+    git(&origin, &["commit", "-a", "--amend", "-m", "v2"]);
+    let (code, out, err) = run(&["wiki", "sync", "docs"]);
+    assert_ne!(code, Some(3), "{out}{err}");
+    assert_eq!(fs::read_to_string(clone.join("doc.md")).unwrap(), "v2");
+    assert_eq!(
+        calls().matches("collection exclude").count(),
+        1,
+        "{}",
+        calls()
+    );
+
+    // A clone on another branch than the pinned one is reported, and sync switches it back.
+    git(&clone, &["checkout", "-b", "other"]);
+    let (_, out, _) = run(&["wiki", "check", "docs"]);
+    assert!(
+        out.contains("on branch 'other', wikis.toml wants 'main'"),
+        "{out}"
+    );
+    let (code, out, err) = run(&["wiki", "sync", "docs"]);
+    assert_ne!(code, Some(3), "{out}{err}");
+    assert!(out.contains("Switched to branch 'main'"), "{out}");
+    assert!(!out.contains("wants 'main'"), "{out}");
+
+    let (_, list, _) = run(&["wiki", "list"]);
+    assert!(list.contains("reference"), "{list}");
+}
+
+#[test]
+fn refs_toml_is_imported_into_wikis_toml_by_any_wiki_command() {
+    let (env, origin) = reference_env();
+    fs::write(
+        env.config_dir().join("refs.toml"),
+        format!(
+            "[refs.docs]\nurl = '{}'\nbranch = 'main'\ndescription = 'Docs'\n",
+            origin.display()
+        ),
+    )
+    .unwrap();
+    let out = env.run(PathMode::Inherit, &["wiki", "list"]);
+    let (o, e) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{o}{e}");
+    assert!(o.contains("docs") && o.contains("reference"), "{o}");
+    assert!(!env.config_dir().join("refs.toml").exists());
+    assert!(env.config_dir().join("refs.toml.bak").exists());
+    let toml = fs::read_to_string(env.config_dir().join("wikis.toml")).unwrap();
+    assert!(
+        toml.contains("[wikis.docs]") && !toml.contains("path"),
+        "{toml}"
+    );
+    // The clone location is the former refs cache, so existing clones keep working.
+    let out = env.run(PathMode::Inherit, &["wiki", "sync", "docs"]);
+    assert_ne!(out.status.code(), Some(3), "{:?}", text(&out));
+    assert!(env.path(".local/share/maga/refs/docs/doc.md").is_file());
+}

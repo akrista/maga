@@ -145,6 +145,8 @@ profile = "work"                # optional: a reusable set from profiles.toml
 include = ["context7", "db-*"]  # names or globs from the global registry (mcp.toml)
 exclude = ["spotify"]
 
+wikis = ["rockery"]            # optional hint for agents: wikis worth searching here
+
 [harnesses]
 grok = false                    # opt a harness out of this project (MCP files and skills)
 
@@ -153,6 +155,8 @@ source = "owner/repo"
 names = ["a-skill"]
 ref = "v1.2"                    # pinned entries never update
 ```
+
+`wikis` is only a hint for agents: `maga project check` notes names that are not registered in `wikis.toml`, and `sync` ignores the list.
 
 `profiles.toml` profiles are now reusable sets: `mcps = [...]` (alias of the older `include`, which keeps working), `exclude`, and `skills = ["owner/repo", "owner/repo@skill", "owner/repo#ref"]`. A project entry for the same skill source replaces the profile's. A profile with no `mcps`/`include` adds no servers to a project.
 
@@ -193,22 +197,31 @@ content_dir = "content"   # default
 collection = "rockery"    # qmd collection, default: the wiki name
 branch = "master"         # optional: warn when the clone is on another branch
 embed = true              # default
+
+[wikis.pangolin]          # no path: a reference repository maga clones and keeps current
+remote = "https://github.com/fosrl/docs-v2"
+branch = "main"           # optional: sync switches the clone to it
+description = "Pangolin documentation"
 ```
+
+An entry needs a `path` or a `remote`. With a `path` it is **your vault**: maga never picks a location, never clones unless you run `maga wiki clone`, and agents may write to it when it has rules (see "Wiki rules" below). With only a `remote` it is a **reference repository** (what `refs.toml` used to hold, shown in the TUI Refs tab): `maga wiki sync` clones it under `~/.local/share/maga/refs/<name>` (the `paths.refs_cache_dir`), updates it with a shallow `fetch` + `reset --hard` (it follows rewritten remote history; local edits are discarded), indexes the whole repository unless `content_dir` is set and keeps its qmd collection out of unscoped queries (`qmd collection exclude`; name it with `-c <name>` to search it). Reference repositories are read-only: `wiki_write_note` and `wiki_append_log` refuse them.
+
+An existing `refs.toml` is imported into `wikis.toml` the first time any wiki command, the TUI or the MCP server runs, then renamed to `refs.toml.bak`; an existing wiki with the same name is kept. A ref with a custom `path` becomes a vault entry at that path covering the whole repository (`content_dir = "."`).
 
 | Command | What it does |
 | :--- | :--- |
 | `maga wiki list` | Registered wikis |
-| `maga wiki add <name> --path <dir> [--remote <url>] [--content-dir ..] [--collection ..] [--branch ..] [--no-embed]` | Write the entry to `wikis.toml` |
+| `maga wiki add <name> (--path <dir> [--remote <url>] \| --remote <url>) [--description ..] [--content-dir ..] [--collection ..] [--branch ..] [--no-embed]` | Write the entry to `wikis.toml` |
 | `maga wiki check [name]` | Read-only: path and git repo, branch, ahead/behind (as of the last fetch, no fetch is done), qmd installed, collection registered for the right folder, index stale versus the files (count and modification times), embeddings pending |
-| `maga wiki sync [name] [--pull]` | Optional `git pull --ff-only` (skipped unless the work tree is clean), register the collection if missing, `qmd update`, then `qmd embed` when `embed` is on and documents are pending. `--check` = `check` |
-| `maga wiki clone <name>` | `git clone` the `remote` into `path` (refuses a non-empty folder) |
+| `maga wiki sync [name] [--pull]` | Optional `git pull --ff-only` (skipped unless the work tree is clean), register the collection if missing, `qmd update`, then `qmd embed` when `embed` is on and documents are pending. Reference repositories are cloned or updated first (`--pull` does not apply) and excluded from unscoped queries. `--check` = `check` |
+| `maga wiki clone <name>` | `git clone` the `remote` into `path` (refuses a non-empty folder); for a reference repository, clone or refresh its cache copy |
 | `maga wiki describe <name>` / `rules-check <name>` | See "Wiki rules" below |
 
 Exit codes as `maga skills check`: 0 converged, 1 drift, 3 error. The index age is read from qmd's SQLite file (`INDEX_PATH`, else `$XDG_CACHE_HOME/qmd/index.sqlite`). MCP: `check_wikis` (read), `sync_wikis` (needs `MAGA_MCP_MUTATIONS=1`; optional `name`, `pull`). Writing notes: see below.
 
 #### Wiki rules: letting agents write notes (`.maga/wiki.toml`)
 
-Agents in any project can create notes in a registered wiki through MCP without loading the vault's skills: the conventions live **in the vault**, in a committed `<wiki path>/.maga/wiki.toml`, and maga enforces them. Without that file the write tools fail with instructions to create it; reads (`check_wikis`, `wiki_describe`) never need writing rights.
+Agents in any project can create notes in a registered wiki through MCP without loading the vault's skills: the conventions live **in the vault**, in a committed `<wiki path>/.maga/wiki.toml`, and maga enforces them. Only vaults registered with a `path` and that file accept writes: without it the write tools fail with instructions to create it, and reference repositories (no `path`) are always refused; reads (`check_wikis`, `wiki_describe`) never need writing rights.
 
 | Section | Keys |
 | :--- | :--- |
@@ -459,7 +472,7 @@ Register maga itself in any harness's MCP config. Read tools are always availabl
 
 | Key | Action |
 | :--- | :--- |
-| <kbd>Tab</kbd> / <kbd>Shift+Tab</kbd> · <kbd>1</kbd>..<kbd>6</kbd> | Switch workspace section: **MCPs (`1`)**, **Plugins (`2`)**, **Guidelines (`3`)**, **Refs (`4`)**, **Skills (`5`)**, **Harness (`6`)** |
+| <kbd>Tab</kbd> / <kbd>Shift+Tab</kbd> · <kbd>1</kbd>..<kbd>6</kbd> | Switch workspace section: **MCPs (`1`)**, **Plugins (`2`)**, **Guidelines (`3`)**, **Refs (`4`, the reference repositories of `wikis.toml`)**, **Skills (`5`)**, **Harness (`6`)** |
 | <kbd>Tab</kbd> (terminals ≥ 120 cols) | Toggle focus between the **left sidebar** and the content. In the sidebar <kbd>j</kbd>/<kbd>k</kbd>/<kbd>g</kbd>/<kbd>G</kbd> switch section live; <kbd>Enter</kbd>/<kbd>Tab</kbd>/<kbd>l</kbd> return to the content. Narrower terminals keep the header tabs and the <kbd>Tab</kbd> section cycle |
 | <kbd>j</kbd> / <kbd>k</kbd> / <kbd>↑</kbd> / <kbd>↓</kbd> | Navigate active list (or scroll `DETAILS` tools when `t` focus is active) |
 | <kbd>PgUp</kbd> / <kbd>PgDn</kbd> / <kbd>Ctrl+u</kbd> / <kbd>Ctrl+d</kbd> | Jump 10 rows up / down |
@@ -482,7 +495,7 @@ Register maga itself in any harness's MCP config. Read tools are always availabl
 | <kbd>h</kbd> / <kbd>l</kbd> · <kbd>Space</kbd> · <kbd>f</kbd> · <kbd>a</kbd> | **Skills** view: focus harness column · enable / disable the skill for it · search skills.sh and install · install by name (<kbd>Tab</kbd> in the dialog: global ⇄ project) |
 | <kbd>6</kbd> · <kbd>Space</kbd> · <kbd>e</kbd>/<kbd>Enter</kbd> · <kbd>H</kbd> | **Harness** view (also one sidebar row per harness): list the MCPs as that harness sees them · force the selected MCP on/off for it only (second press returns to inheriting) · open its MCP config in `$EDITOR` · enable/disable syncing with the harness |
 | <kbd>4</kbd> · <kbd>s</kbd> / <kbd>u</kbd> / <kbd>r</kbd> | **Refs** view: update all / the selected ref (shallow `fetch` + `reset --hard` in a worker thread, so the UI stays responsive; each repo shows its own ✓/✗ and time) · reload the registry and re-read every clone. The inspector shows branch, commit, date, whether the work tree is dirty and whether the clone is shallow. Clones are caches: local edits are discarded on update, so avoid committing or reverting inside them |
-| <kbd>4</kbd> · <kbd>c</kbd> | **Ref conflicts**: a ref conflicts when `refs.toml` pins a `branch` the clone is not on, or its `url` differs from the clone's `origin` (equivalent forms such as `ssh`/`https` or a trailing `.git` do not count). `s`/`u` skip conflicted refs instead of moving them; <kbd>c</kbd> opens a resolver: <kbd>t</kbd> follows `refs.toml` (switch the branch or re-point `origin` and update), <kbd>c</kbd> follows the clone (writes its branch or URL into `refs.toml`; rewriting the file drops its comments), <kbd>Esc</kbd> skips. For URLs, maga hints which one's repo name fits the folder name, but the choice is yours. Without a pinned `branch`, an update stays on the branch the clone is on |
+| <kbd>4</kbd> · <kbd>c</kbd> | **Ref conflicts**: a ref conflicts when `wikis.toml` pins a `branch` the clone is not on, or its `url` differs from the clone's `origin` (equivalent forms such as `ssh`/`https` or a trailing `.git` do not count). `s`/`u` skip conflicted refs instead of moving them; <kbd>c</kbd> opens a resolver: <kbd>t</kbd> follows `wikis.toml` (switch the branch or re-point `origin` and update), <kbd>c</kbd> follows the clone (writes its branch or URL into `wikis.toml`; rewriting the file drops its comments), <kbd>Esc</kbd> skips. For URLs, maga hints which one's repo name fits the folder name, but the choice is yours. Without a pinned `branch`, an update stays on the branch the clone is on |
 | <kbd>L</kbd> | Open the **message log**: every status message of the session with its time and level (info / warning / error), newest first; <kbd>j</kbd>/<kbd>k</kbd> scroll, <kbd>g</kbd>/<kbd>G</kbd> jump, <kbd>Esc</kbd> closes. Long messages are cut with `…` in the status line and read in full here |
 | <kbd>?</kbd> | Open Keyboard Shortcuts & ASCII Witch splash modal |
 | <kbd>q</kbd> / <kbd>Ctrl+C</kbd> | Quit `maga` |
@@ -579,7 +592,7 @@ NODE_ENV = "production"
 | `doctor` | | Which of git, bun/npx, the skills CLI, qmd, pandoc, defuddle and enabled MCP server commands are missing |
 | `sync_skills_bucket` | yes | Install and link the bucket through the `skills` CLI (`update` also moves unpinned skills to newest upstream) |
 
-Secret **values** are never returned: endpoints, flags and URL credentials are masked, and every response is scrubbed of the values in `.env.local` and of any secret still literal in the registry. Deliberately not exposed: adding or deleting servers (it would let an agent register an arbitrary command), plugin uninstall, skill removal, guidelines and refs, self-update and settings. Those stay in the TUI.
+Secret **values** are never returned: endpoints, flags and URL credentials are masked, and every response is scrubbed of the values in `.env.local` and of any secret still literal in the registry. Deliberately not exposed: adding or deleting servers (it would let an agent register an arbitrary command), plugin uninstall, skill removal, guidelines, self-update and settings. Those stay in the TUI.
 
 ### 2. Per-Harness Plugin Ledger (`~/.config/maga/plugins.toml`)
 

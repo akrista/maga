@@ -210,7 +210,7 @@ pub enum ActiveMode {
     MessageLog {
         scroll: usize,
     },
-    /// Resolver for a disagreement between `refs.toml` and a reference clone.
+    /// Resolver for a disagreement between `wikis.toml` and a reference clone.
     RefConflict {
         alias: String,
     },
@@ -1940,7 +1940,7 @@ impl App {
         if aliases.is_empty() && !conflicted.is_empty() {
             self.status_message = Some((
                 format!(
-                    "✗ {} ref(s) have conflicts with refs.toml: press c to resolve ({})",
+                    "✗ {} ref(s) have conflicts with wikis.toml: press c to resolve ({})",
                     conflicted.len(),
                     conflicted.join(", ")
                 ),
@@ -2018,7 +2018,7 @@ impl App {
         }
     }
 
-    // ── Ref conflicts: refs.toml vs the clone on disk ──
+    // ── Ref conflicts: wikis.toml vs the clone on disk ──
 
     /// Disagreements between a registry entry and its clone (needs the cached clone state).
     pub fn ref_conflicts(&self, alias: &str) -> Vec<RefConflict> {
@@ -2067,8 +2067,8 @@ impl App {
         }
     }
 
-    /// Resolves the first conflict of `alias`: follow `refs.toml` (change the clone, in the
-    /// background) or follow the clone (rewrite `refs.toml`).
+    /// Resolves the first conflict of `alias`: follow `wikis.toml` (change the clone, in the
+    /// background) or follow the clone (rewrite `wikis.toml`).
     fn resolve_ref_conflict(&mut self, alias: String, use_toml: bool) {
         let Some(conflict) = self.ref_conflicts(&alias).into_iter().next() else {
             self.mode = ActiveMode::Normal;
@@ -2092,7 +2092,7 @@ impl App {
             } => entry.branch = Some(branch.clone()),
             RefConflict::Branch { actual: None, .. } => {
                 self.status_message = Some((
-                    "The clone is on a detached HEAD: choose refs.toml (t)".to_string(),
+                    "The clone is on a detached HEAD: choose wikis.toml (t)".to_string(),
                     true,
                 ));
                 return;
@@ -2106,7 +2106,7 @@ impl App {
         match saved {
             Ok(()) => {
                 self.status_message = Some((
-                    format!("✓ refs.toml now follows the clone of '{alias}'"),
+                    format!("✓ wikis.toml now follows the clone of '{alias}'"),
                     false,
                 ));
                 self.mode = if self.ref_conflicts(&alias).is_empty() {
@@ -2116,13 +2116,13 @@ impl App {
                 };
             }
             Err(e) => {
-                self.status_message = Some((format!("✗ Failed to save refs.toml: {e}"), true));
+                self.status_message = Some((format!("✗ Failed to save wikis.toml: {e}"), true));
                 self.mode = ActiveMode::Normal;
             }
         }
     }
 
-    /// Makes the clone follow `refs.toml` (network work, so on the worker thread).
+    /// Makes the clone follow `wikis.toml` (network work, so on the worker thread).
     fn spawn_ref_resolution(&mut self, alias: String, conflict: RefConflict) {
         if self.refs_busy {
             self.status_message = Some(("A refs update is already running".to_string(), true));
@@ -3065,7 +3065,7 @@ impl App {
                         original_name: None,
                         conflict_index: None,
                         initial_toml: String::new(),
-                        direct_file_path: Some(paths.refs_toml.clone()),
+                        direct_file_path: Some(crate::domain::wiki::wikis_path(paths)),
                     });
                 }
             }
@@ -5067,11 +5067,14 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         assert_eq!(app.refs_selected, 0);
 
-        // Press 'e' to open refs.toml in editor
+        // Press 'e' to open wikis.toml in editor
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         assert!(app.pending_editor.is_some());
         let req = app.pending_editor.take().unwrap();
-        assert_eq!(req.direct_file_path, Some(paths.refs_toml));
+        assert_eq!(
+            req.direct_file_path,
+            Some(crate::domain::wiki::wikis_path(&paths))
+        );
         // Tab cycling: Refs -> Skills -> Mcps
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.section, WorkspaceSection::Skills);
@@ -5571,7 +5574,7 @@ mod tests {
         let clone_doc = dir.path().join("refs").join("docs").join("doc.md");
         assert_eq!(std::fs::read_to_string(&clone_doc).unwrap(), "main docs");
 
-        // refs.toml now pins v2 while the clone is on main: a conflict.
+        // wikis.toml now pins v2 while the clone is on main: a conflict.
         app.loaded.refs.refs.get_mut("docs").unwrap().branch = Some("v2".to_string());
         assert_eq!(app.ref_conflicts("docs").len(), 1);
 
@@ -5585,7 +5588,7 @@ mod tests {
         assert!(!app.refs_busy);
         assert_eq!(std::fs::read_to_string(&clone_doc).unwrap(), "main docs");
 
-        // c opens the resolver; t follows refs.toml: the clone switches to v2.
+        // c opens the resolver; t follows wikis.toml: the clone switches to v2.
         press(&mut app, 'c');
         assert_eq!(
             app.mode,
@@ -5605,7 +5608,7 @@ mod tests {
         press(&mut app, 'c');
         assert_eq!(app.mode, ActiveMode::Normal);
         assert_eq!(app.loaded.refs.refs["docs"].branch.as_deref(), Some("v2"));
-        let saved = std::fs::read_to_string(dir.path().join("refs.toml")).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("wikis.toml")).unwrap();
         assert!(saved.contains("branch = \"v2\""), "{saved}");
         assert!(app.ref_conflicts("docs").is_empty());
 
@@ -5627,18 +5630,18 @@ mod tests {
         let other = dir.path().join("other-origin");
         make_origin(&other, "other docs");
 
-        // refs.toml names another repository than the clone's origin.
+        // wikis.toml names another repository than the clone's origin.
         app.loaded.refs.refs.get_mut("docs").unwrap().url = file_url(&other);
         press(&mut app, 'c');
         assert!(matches!(app.mode, ActiveMode::RefConflict { .. }));
-        press(&mut app, 'c'); // follow the clone: refs.toml takes the clone's origin URL
+        press(&mut app, 'c'); // follow the clone: wikis.toml takes the clone's origin URL
         assert!(crate::domain::refs::same_repo(
             &app.loaded.refs.refs["docs"].url,
             &file_url(&origin)
         ));
         assert!(app.ref_conflicts("docs").is_empty());
 
-        // Again, but follow refs.toml: origin is re-pointed and the clone updated from it.
+        // Again, but follow wikis.toml: origin is re-pointed and the clone updated from it.
         app.loaded.refs.refs.get_mut("docs").unwrap().url = file_url(&other);
         press(&mut app, 'c');
         press(&mut app, 't');

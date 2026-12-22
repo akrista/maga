@@ -177,7 +177,7 @@ pub fn repo_info(dir: &Path) -> Option<RepoInfo> {
 }
 
 /// Branch the clone currently has checked out (`None` when HEAD is detached).
-fn current_branch(dir: &Path) -> Option<String> {
+pub(crate) fn current_branch(dir: &Path) -> Option<String> {
     run_git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .filter(|out| out.status.success())
@@ -227,15 +227,15 @@ pub fn name_matches_alias(alias: &str, url: &str) -> bool {
     !repo.is_empty() && (repo == alias || repo.contains(&alias) || alias.contains(&repo))
 }
 
-/// A disagreement between `refs.toml` and the clone on disk.
+/// A disagreement between `wikis.toml` and the clone on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefConflict {
-    /// `refs.toml` pins `wanted`, the clone is on `actual` (`None` = detached HEAD).
+    /// `wikis.toml` pins `wanted`, the clone is on `actual` (`None` = detached HEAD).
     Branch {
         wanted: String,
         actual: Option<String>,
     },
-    /// `refs.toml` and the clone's `origin` point at different repositories.
+    /// `wikis.toml` and the clone's `origin` point at different repositories.
     Url { wanted: String, actual: String },
 }
 
@@ -262,7 +262,7 @@ pub fn detect_conflicts(entry: &RefRepoEntry, info: &RepoInfo) -> Vec<RefConflic
     found
 }
 
-/// Makes the clone follow `refs.toml`'s branch: fetch it and force the checkout (local edits in a
+/// Makes the clone follow `wikis.toml`'s branch: fetch it and force the checkout (local edits in a
 /// reference clone are discarded, as on every update).
 pub fn switch_clone_branch(dir: &Path, branch: &str) -> Result<String, String> {
     let fetch = run_git(dir, &["fetch", "--depth", "1", "origin", branch])

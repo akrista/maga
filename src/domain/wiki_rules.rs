@@ -184,6 +184,11 @@ impl Rules {
     }
 
     pub fn load(name: &str, entry: &WikiEntry) -> Result<Self, String> {
+        if entry.is_cache_managed() {
+            return Err(format!(
+                "wiki '{name}' is a read-only reference (no `path` in wikis.toml, maga owns the clone): only vaults registered with a `path` and a `.maga/wiki.toml` accept writes"
+            ));
+        }
         let path = rules_path(entry);
         let text = fs::read_to_string(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -1025,12 +1030,8 @@ mod tests {
         fs::create_dir_all(dir.path().join("content/private")).unwrap();
         fs::create_dir_all(dir.path().join("content/skills")).unwrap();
         let entry = WikiEntry {
-            path: dir.path().to_string_lossy().into_owned(),
-            remote: None,
-            content_dir: None,
-            collection: None,
-            branch: None,
-            embed: None,
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            ..WikiEntry::default()
         };
         let rules = Rules::parse(&readme_example()).unwrap();
         Vault {

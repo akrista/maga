@@ -544,7 +544,7 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             " ↑/↓/j/k: Navigate · Space: Toggle override · Enter/Esc: Close & Save"
         }
         ActiveMode::RefConflict { .. } => {
-            " t: use refs.toml · c: use the clone · Esc: skip for now"
+            " t: use wikis.toml · c: use the clone · Esc: skip for now"
         }
         ActiveMode::MessageLog { .. } => {
             " j/k/PgUp/PgDn: scroll (newest first) · g/G: newest/oldest · Esc/q/L: close"
@@ -564,7 +564,7 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                 " Tab/1-6: view  j/k: nav  e/Enter: edit AGENTS.md  s: resync links  t: details  r/R: refresh  ?: help  q: quit"
             }
             WorkspaceSection::Refs => {
-                " Tab/1-6: view  j/k: nav  Enter: sync ref  u: update ref  s: update all  c: resolve conflicts  e: edit refs.toml  r/R: refresh  ?: help  q: quit"
+                " Tab/1-6: view  j/k: nav  Enter: sync ref  u: update ref  s: update all  c: resolve conflicts  e: edit wikis.toml  r/R: refresh  ?: help  q: quit"
             }
             WorkspaceSection::Skills => {
                 " Tab/1-6: view  j/k: nav  h/l: harness  Space: enable/disable  f: search  a: install by name  r: reload  ?: help  q: quit"
@@ -1121,7 +1121,7 @@ fn draw_message_log_modal(f: &mut Frame, area: Rect, app: &App, scroll: usize, t
     );
 }
 
-/// Resolver for a disagreement between `refs.toml` and a reference clone.
+/// Resolver for a disagreement between `wikis.toml` and a reference clone.
 fn draw_ref_conflict_modal(f: &mut Frame, area: Rect, app: &App, alias: &str, theme: &Theme) {
     let modal = centered_rect(86, 15, area);
     f.render_widget(Clear, modal);
@@ -1157,31 +1157,31 @@ fn draw_ref_conflict_modal(f: &mut Frame, area: Rect, app: &App, alias: &str, th
                 .as_deref()
                 .map_or("a detached HEAD".to_string(), |b| format!("'{b}'"));
             lines.push(Line::from(Span::styled(
-                format!("refs.toml pins branch '{wanted}', but the clone is on {on}."),
+                format!("wikis.toml pins branch '{wanted}', but the clone is on {on}."),
                 theme.base,
             )));
             lines.push(Line::from(""));
             lines.push(option(
                 "t",
                 format!(
-                    "Use refs.toml: switch the clone to '{wanted}' (local edits are discarded)"
+                    "Use wikis.toml: switch the clone to '{wanted}' (local edits are discarded)"
                 ),
             ));
             lines.push(option(
                 "c",
                 match actual {
-                    Some(b) => format!("Use the clone: write '{b}' into refs.toml (rewrites the file; comments are lost)"),
+                    Some(b) => format!("Use the clone: write '{b}' into wikis.toml (rewrites the file; comments are lost)"),
                     None => "Use the clone: unavailable on a detached HEAD".to_string(),
                 },
             ));
         }
         Some(RefConflict::Url { wanted, actual }) => {
             lines.push(Line::from(Span::styled(
-                "refs.toml and the clone's origin point at different repositories:",
+                "wikis.toml and the clone's origin point at different repositories:",
                 theme.base,
             )));
             lines.push(Line::from(vec![
-                Span::styled("  refs.toml:     ", theme.muted),
+                Span::styled("  wikis.toml:     ", theme.muted),
                 Span::styled(wanted.clone(), theme.base),
                 Span::styled(hint(wanted), theme.success),
             ]));
@@ -1193,11 +1193,11 @@ fn draw_ref_conflict_modal(f: &mut Frame, area: Rect, app: &App, alias: &str, th
             lines.push(Line::from(""));
             lines.push(option(
                 "t",
-                "Use refs.toml: point the clone's origin at it and update".to_string(),
+                "Use wikis.toml: point the clone's origin at it and update".to_string(),
             ));
             lines.push(option(
                 "c",
-                "Use the clone: write its origin URL into refs.toml (rewrites the file; comments are lost)"
+                "Use the clone: write its origin URL into wikis.toml (rewrites the file; comments are lost)"
                     .to_string(),
             ));
         }
@@ -2155,8 +2155,8 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         let modal = render_to_string(130, 40, &app, false);
         assert!(modal.contains("REF CONFLICT · docs-v2"));
-        assert!(modal.contains("refs.toml pins branch 'v2', but the clone is on 'main'"));
-        assert!(modal.contains("[t] Use refs.toml") && modal.contains("[c] Use the clone"));
+        assert!(modal.contains("wikis.toml pins branch 'v2', but the clone is on 'main'"));
+        assert!(modal.contains("[t] Use wikis.toml") && modal.contains("[c] Use the clone"));
         assert!(modal.contains("rewrites the file"));
 
         // A different repository: both URLs are shown, with a hint for the one that fits.

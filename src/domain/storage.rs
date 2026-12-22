@@ -741,14 +741,26 @@ impl LoadedConfigs {
             ProfilesConfig::default()
         };
 
-        let refs_exists = paths.refs_toml.exists();
-        let refs = if refs_exists {
-            let content = fs::read_to_string(&paths.refs_toml)
-                .map_err(|e| format!("Failed to read {}: {e}", paths.refs_toml.display()))?;
-            crate::domain::refs::RefsRegistry::from_toml(&content)
-                .map_err(|e| format!("Failed to parse {}: {e}", paths.refs_toml.display()))?
-        } else {
-            crate::domain::refs::RefsRegistry::default()
+        // The Refs tab is a view of the cache-managed entries of wikis.toml.
+        let wikis = crate::domain::wiki::load_registry(paths)?;
+        let refs_exists = crate::domain::wiki::wikis_path(paths).exists();
+        let refs = crate::domain::refs::RefsRegistry {
+            refs: wikis
+                .wikis
+                .iter()
+                .filter(|(_, e)| e.is_cache_managed())
+                .filter_map(|(name, e)| {
+                    Some((
+                        name.clone(),
+                        crate::domain::refs::RefRepoEntry {
+                            url: e.remote.clone()?,
+                            branch: e.branch.clone(),
+                            description: e.description.clone(),
+                            path: None,
+                        },
+                    ))
+                })
+                .collect(),
         };
 
         let pinned_servers = hand_edited_servers(&mcp, &paths.mcp_baseline_path());
@@ -810,13 +822,21 @@ impl LoadedConfigs {
         Ok(())
     }
 
-    /// Writes `refs.toml` atomically to disk.
+    /// Writes the Refs tab back into `wikis.toml`: its cache-managed entries are replaced by
+    /// `self.refs` (fields the tab does not show are kept), vault entries are untouched.
     pub fn save_refs(&mut self, paths: &StoragePaths) -> Result<(), String> {
-        let refs_str = self
-            .refs
-            .to_toml()
-            .map_err(|e| format!("Failed to serialize refs registry: {e}"))?;
-        write_atomic_with_backup(&paths.refs_toml, &refs_str)?;
+        let file = crate::domain::wiki::wikis_path(paths);
+        let mut registry = crate::domain::wiki::WikisRegistry::load(&file)?;
+        registry
+            .wikis
+            .retain(|name, e| !e.is_cache_managed() || self.refs.refs.contains_key(name));
+        for (name, r) in &self.refs.refs {
+            let entry = registry.wikis.entry(name.clone()).or_default();
+            entry.remote = Some(r.url.clone());
+            entry.branch = r.branch.clone();
+            entry.description = r.description.clone();
+        }
+        registry.save(&file)?;
         self.refs_exists = true;
         Ok(())
     }
@@ -1257,7 +1277,8 @@ mod tests {
         );
 
         configs.save_refs(&paths).expect("save refs");
-        assert!(paths.refs_toml.exists());
+        assert!(!paths.refs_toml.exists());
+        assert!(crate::domain::wiki::wikis_path(&paths).exists());
 
         let reloaded = LoadedConfigs::load(&paths).expect("reload configs");
         assert!(reloaded.refs_exists);

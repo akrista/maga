@@ -10,7 +10,7 @@ use crate::domain::exec::find_program;
 use crate::domain::model::{McpServerConfig, Transport, normalize_command_and_args};
 use crate::domain::skills::strip_ansi;
 use crate::domain::storage::{LoadedConfigs, StoragePaths};
-use crate::domain::wiki::{WikisRegistry, wikis_path};
+use crate::domain::wiki::load_registry;
 
 /// Resolves `command` on `PATH` the way the OS would (PATHEXT on Windows, `.cmd`/`.exe` shims).
 pub fn which(command: &str) -> Option<PathBuf> {
@@ -297,11 +297,16 @@ pub fn collect(inputs: &Inputs) -> DoctorReport {
 /// Loads the registries and reports. `Err` only when a config cannot be read.
 pub fn run(paths: &StoragePaths) -> Result<DoctorReport, String> {
     let loaded = LoadedConfigs::load(paths)?;
-    let wikis = WikisRegistry::load(&wikis_path(paths))?;
+    let wikis = load_registry(paths)?;
+    let refs = wikis
+        .wikis
+        .values()
+        .filter(|e| e.is_cache_managed())
+        .count();
     Ok(collect(&Inputs {
         servers: &loaded.mcp.mcps,
-        wikis: wikis.wikis.len(),
-        refs: loaded.refs.refs.len(),
+        wikis: wikis.wikis.len() - refs,
+        refs,
         skills_toml: paths.skills_toml.exists(),
     }))
 }

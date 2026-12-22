@@ -1,7 +1,9 @@
 //! LLM wikis: markdown vaults (e.g. an Obsidian repo) that `qmd` indexes so agents can search
 //! them. `~/.config/maga/wikis.toml` lists them; maga checks them without side effects and, on
-//! request, pulls, registers the qmd collection, re-indexes and embeds. maga never clones to a
-//! location it chose itself: `path` is the user's, and `clone` only runs when asked.
+//! request, pulls, registers the qmd collection, re-indexes and embeds. An entry with a `path` is
+//! the user's vault: maga never clones into a location it chose itself and `clone` only runs when
+//! asked. An entry with only a `remote` is a cache-managed reference repository: maga clones it
+//! under the refs cache dir, keeps it current on `sync` and leaves it out of unscoped qmd queries.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,26 +14,84 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::doctor::which;
-use crate::domain::refs::same_repo;
+use crate::domain::refs::{
+    RefRepoEntry, RefsRegistry, clone_or_update_ref, current_branch, repo_info, same_repo,
+    set_clone_url, switch_clone_branch,
+};
 use crate::domain::skills::strip_ansi;
 use crate::domain::storage::StoragePaths;
 
 const QMD_INSTALL: &str = "bun add -g @tobilu/qmd";
 const MASK: &str = "**/*.md";
 
-/// `wikis.toml` lives next to `refs.toml`.
+/// `wikis.toml` lives next to the legacy `refs.toml`.
 pub fn wikis_path(paths: &StoragePaths) -> PathBuf {
     paths.refs_toml.with_file_name("wikis.toml")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Folds the legacy `refs.toml` into `wikis.toml` and retires it as `refs.toml.bak`. A ref
+/// becomes a cache-managed entry (`url` is the `remote`); one with a custom `path` becomes a vault
+/// entry at that path covering the whole repository. A wiki with the same name wins. Idempotent:
+/// once `refs.toml` is renamed there is nothing left to do.
+pub fn migrate_refs(paths: &StoragePaths) -> Result<(), String> {
+    let legacy = &paths.refs_toml;
+    let Ok(text) = fs::read_to_string(legacy) else {
+        return Ok(());
+    };
+    let refs = RefsRegistry::from_toml(&text)
+        .map_err(|e| format!("Failed to parse {}: {e}", legacy.display()))?;
+    if refs.refs.is_empty() {
+        return Ok(());
+    }
+    let file = wikis_path(paths);
+    let mut registry = WikisRegistry::load(&file)?;
+    for (name, r) in refs.refs {
+        let entry = WikiEntry {
+            content_dir: r.path.is_some().then(|| ".".to_string()),
+            path: r.path,
+            remote: Some(r.url),
+            description: r.description,
+            branch: r.branch,
+            ..WikiEntry::default()
+        };
+        // An existing wiki of that name is kept as is.
+        let _ = registry.add(&name, entry);
+    }
+    registry.save(&file)?;
+    let bak = legacy.with_file_name("refs.toml.bak");
+    let _ = fs::remove_file(&bak);
+    fs::rename(legacy, &bak).map_err(|e| format!("Failed to retire {}: {e}", legacy.display()))
+}
+
+/// Names registered in `wikis.toml` (after the legacy refs migration).
+pub fn registered_names(
+    paths: &StoragePaths,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    Ok(load_registry(paths)?.wikis.into_keys().collect())
+}
+
+/// The registry as every command sees it: legacy refs migrated, cache-managed entries resolved.
+pub fn load_registry(paths: &StoragePaths) -> Result<WikisRegistry, String> {
+    migrate_refs(paths)?;
+    let mut registry = WikisRegistry::load(&wikis_path(paths))?;
+    registry.resolve_cache(&paths.refs_cache_dir);
+    Ok(registry)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WikiEntry {
-    /// Local clone (`~/` allowed). Chosen by the user.
-    pub path: String,
-    /// Git URL, used only by `maga wiki clone`.
+    /// Local clone (`~/` allowed), chosen by the user. Without it the entry is a cache-managed
+    /// reference repository cloned from `remote` under the refs cache dir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Git URL: what `maga wiki clone` clones for a vault, and what a cache-managed entry tracks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
-    /// Folder with the notes, relative to `path` (default `content`).
+    /// What the repository is, shown in the Refs tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Folder with the notes, relative to the root (default `content`; the whole repository for
+    /// a cache-managed entry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_dir: Option<String>,
     /// qmd collection name (default: the wiki name).
@@ -42,21 +102,40 @@ pub struct WikiEntry {
     /// Generate embeddings after indexing (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<bool>,
+    /// Where a cache-managed entry lives (`<refs cache>/<name>`); filled in by
+    /// [`WikisRegistry::resolve_cache`], never stored.
+    #[serde(skip)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl WikiEntry {
+    /// No `path`: maga owns the clone.
+    pub fn is_cache_managed(&self) -> bool {
+        self.path.is_none()
+    }
+
     pub fn root(&self) -> PathBuf {
-        if (self.path.starts_with("~/") || self.path.starts_with("~\\"))
+        let Some(path) = &self.path else {
+            return self.cache_dir.clone().unwrap_or_default();
+        };
+        if (path.starts_with("~/") || path.starts_with("~\\"))
             && let Ok(home) = crate::domain::guidelines::home_dir()
         {
-            return home.join(&self.path[2..]);
+            return home.join(&path[2..]);
         }
-        PathBuf::from(&self.path)
+        PathBuf::from(path)
     }
 
     pub fn content_path(&self) -> PathBuf {
-        self.root()
-            .join(self.content_dir.as_deref().unwrap_or("content"))
+        let default = if self.is_cache_managed() {
+            "."
+        } else {
+            "content"
+        };
+        match self.content_dir.as_deref().unwrap_or(default) {
+            "." | "" => self.root(),
+            dir => self.root().join(dir),
+        }
     }
 
     pub fn collection_name(&self, name: &str) -> String {
@@ -74,10 +153,13 @@ pub struct WikisRegistry {
     pub wikis: BTreeMap<String, WikiEntry>,
 }
 
+/// Letters, digits, `-`, `_` and inner dots (`roots.io`); never a leading dot, the name is also
+/// a folder in the refs cache.
 fn safe_name(s: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('.')
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 impl WikisRegistry {
@@ -86,11 +168,17 @@ impl WikisRegistry {
         for (name, entry) in &reg.wikis {
             if !safe_name(name) {
                 return Err(format!(
-                    "Invalid wiki name '{name}': use letters, digits, - and _"
+                    "Invalid wiki name '{name}': use letters, digits, -, _ and ."
                 ));
             }
-            if entry.path.trim().is_empty() {
-                return Err(format!("wiki '{name}' has an empty path"));
+            match (&entry.path, &entry.remote) {
+                (Some(p), _) if p.trim().is_empty() => {
+                    return Err(format!("wiki '{name}' has an empty path"));
+                }
+                (None, remote) if remote.as_deref().is_none_or(|r| r.trim().is_empty()) => {
+                    return Err(format!("wiki '{name}' needs a `path` or a `remote`"));
+                }
+                _ => {}
             }
             if let Some(c) = &entry.collection
                 && !safe_name(c)
@@ -119,11 +207,20 @@ impl WikisRegistry {
         fs::write(path, text).map_err(|e| format!("Cannot write {}: {e}", path.display()))
     }
 
+    /// Points every cache-managed entry at `<cache_root>/<name>`.
+    pub fn resolve_cache(&mut self, cache_root: &Path) {
+        for (name, entry) in &mut self.wikis {
+            if entry.is_cache_managed() {
+                entry.cache_dir = Some(cache_root.join(name));
+            }
+        }
+    }
+
     /// Registers a new wiki; refuses to replace an existing one.
     pub fn add(&mut self, name: &str, entry: WikiEntry) -> Result<(), String> {
         if !safe_name(name) {
             return Err(format!(
-                "Invalid wiki name '{name}': use letters, digits, - and _"
+                "Invalid wiki name '{name}': use letters, digits, -, _ and ."
             ));
         }
         if self.wikis.contains_key(name) {
@@ -503,7 +600,9 @@ pub fn check(name: &str, entry: &WikiEntry) -> WikiReport {
     let mut report = WikiReport::new(name);
     let root = entry.root();
     if !root.is_dir() {
-        let hint = if entry.remote.is_some() {
+        let hint = if entry.is_cache_managed() {
+            format!(" (`maga wiki sync {name}` clones it)")
+        } else if entry.remote.is_some() {
             format!(" (`maga wiki clone {name}`)")
         } else {
             String::new()
@@ -542,15 +641,18 @@ pub struct SyncOutcome {
 /// re-indexes and embeds what is pending. Never touches the notes themselves.
 pub fn sync(name: &str, entry: &WikiEntry, pull: bool) -> Result<SyncOutcome, String> {
     let root = entry.root();
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    if entry.is_cache_managed() {
+        update_cache_clone(name, entry, &root, &mut applied)?;
+    }
     if !root.is_dir() {
         return Err(format!(
             "wiki '{name}': path {} does not exist",
             root.display()
         ));
     }
-    let mut applied = Vec::new();
-    let mut skipped = Vec::new();
-    if pull {
+    if pull && !entry.is_cache_managed() {
         if !root.join(".git").exists() {
             return Err(format!(
                 "wiki '{name}': {} is not a git repository",
@@ -611,6 +713,9 @@ pub fn sync(name: &str, entry: &WikiEntry, pull: bool) -> Result<SyncOutcome, St
         qmd(&root, &["embed"])?;
         applied.push("qmd embed".to_string());
     }
+    if entry.is_cache_managed() && exclude_from_default_queries(&root, &collection)? {
+        applied.push(format!("qmd collection exclude {collection}"));
+    }
     Ok(SyncOutcome {
         applied,
         skipped,
@@ -618,8 +723,64 @@ pub fn sync(name: &str, entry: &WikiEntry, pull: bool) -> Result<SyncOutcome, St
     })
 }
 
-/// `git clone` of `remote` into `path`; refuses a non-empty target.
+/// Clones or refreshes a cache-managed reference repository: follows the remote even when its
+/// history was rewritten (shallow fetch + `reset --hard`) and honours `branch`.
+fn update_cache_clone(
+    name: &str,
+    entry: &WikiEntry,
+    root: &Path,
+    applied: &mut Vec<String>,
+) -> Result<(), String> {
+    let remote = entry
+        .remote
+        .clone()
+        .ok_or_else(|| format!("wiki '{name}' has no `remote` in wikis.toml"))?;
+    if root.join(".git").exists() {
+        // The cache is disposable: origin and branch follow wikis.toml.
+        if let Some(info) = repo_info(root)
+            && info.url.as_deref().is_some_and(|u| !same_repo(u, &remote))
+        {
+            set_clone_url(root, &remote)?;
+            applied.push(format!("git remote set-url origin {remote}"));
+        }
+        if let Some(want) = entry.branch.as_deref()
+            && current_branch(root).as_deref() != Some(want)
+        {
+            applied.push(switch_clone_branch(root, want)?);
+        }
+    }
+    let repo = RefRepoEntry {
+        url: remote,
+        branch: entry.branch.clone(),
+        description: None,
+        path: None,
+    };
+    applied.push(clone_or_update_ref(name, &repo, root)?);
+    Ok(())
+}
+
+/// Keeps a reference collection out of unscoped qmd queries (`includeByDefault: false`).
+/// Returns whether it had to change anything.
+fn exclude_from_default_queries(root: &Path, collection: &str) -> Result<bool, String> {
+    let shown = qmd(root, &["collection", "show", collection])?;
+    if strip_ansi(&shown)
+        .lines()
+        .any(|l| l.trim().strip_prefix("Include:").map(str::trim) == Some("no"))
+    {
+        return Ok(false);
+    }
+    qmd(root, &["collection", "exclude", collection])?;
+    Ok(true)
+}
+
+/// `git clone` of `remote` into `path`; refuses a non-empty target. A cache-managed entry is
+/// cloned (or refreshed) into the refs cache.
 pub fn clone_wiki(name: &str, entry: &WikiEntry) -> Result<String, String> {
+    if entry.is_cache_managed() {
+        let mut applied = Vec::new();
+        update_cache_clone(name, entry, &entry.root(), &mut applied)?;
+        return Ok(applied.join("; "));
+    }
     let remote = entry
         .remote
         .as_deref()
@@ -671,15 +832,73 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_needs_a_path_or_a_remote_and_names_may_contain_dots() {
+        let reg = WikisRegistry::parse(
+            "[wikis.\"roots.io\"]\nremote = \"https://x/y.git\"\ndescription = \"d\"\n",
+        )
+        .unwrap();
+        let entry = &reg.wikis["roots.io"];
+        assert!(entry.is_cache_managed());
+        assert_eq!(entry.content_path(), entry.root());
+        assert!(WikisRegistry::parse("[wikis.a]\ndescription = \"d\"").is_err());
+        assert!(WikisRegistry::parse("[wikis.\".hidden\"]\nremote = \"x\"").is_err());
+        let mut reg = reg;
+        reg.resolve_cache(Path::new("/cache"));
+        assert_eq!(reg.wikis["roots.io"].root(), Path::new("/cache/roots.io"));
+    }
+
+    #[test]
+    fn migration_imports_refs_without_overwriting_and_retires_the_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::in_dir(dir.path());
+        fs::write(wikis_path(&paths), "[wikis.react]\npath = \"/mine\"\n").unwrap();
+        fs::write(
+            &paths.refs_toml,
+            "[refs.pangolin]\nurl = \"https://x/p.git\"\nbranch = \"main\"\ndescription = \"Docs\"\n\
+             [refs.react]\nurl = \"https://x/r.git\"\n\
+             [refs.custom]\nurl = \"https://x/c.git\"\npath = \"/somewhere/c\"\n",
+        )
+        .unwrap();
+
+        let reg = load_registry(&paths).unwrap();
+        assert!(!paths.refs_toml.exists());
+        assert!(dir.path().join("refs.toml.bak").exists());
+        let pangolin = &reg.wikis["pangolin"];
+        assert!(pangolin.is_cache_managed());
+        assert_eq!(pangolin.remote.as_deref(), Some("https://x/p.git"));
+        assert_eq!(pangolin.branch.as_deref(), Some("main"));
+        assert_eq!(pangolin.description.as_deref(), Some("Docs"));
+        assert_eq!(pangolin.root(), dir.path().join("refs").join("pangolin"));
+        // The existing wiki of the same name wins.
+        assert_eq!(reg.wikis["react"].path.as_deref(), Some("/mine"));
+        assert!(reg.wikis["react"].remote.is_none());
+        // A custom location stays where it was, covering the whole repository.
+        let custom = &reg.wikis["custom"];
+        assert_eq!(custom.path.as_deref(), Some("/somewhere/c"));
+        assert_eq!(custom.content_path(), Path::new("/somewhere/c"));
+
+        // Idempotent: nothing left to import, nothing changes.
+        let saved = fs::read_to_string(wikis_path(&paths)).unwrap();
+        assert_eq!(load_registry(&paths).unwrap(), reg);
+        assert_eq!(fs::read_to_string(wikis_path(&paths)).unwrap(), saved);
+    }
+
+    #[test]
+    fn an_empty_refs_toml_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::in_dir(dir.path());
+        fs::write(&paths.refs_toml, "# nothing yet\n").unwrap();
+        migrate_refs(&paths).unwrap();
+        assert!(paths.refs_toml.exists());
+        assert!(!wikis_path(&paths).exists());
+    }
+
+    #[test]
     fn add_refuses_duplicates() {
         let mut reg = WikisRegistry::default();
         let entry = WikiEntry {
-            path: "x".into(),
-            remote: None,
-            content_dir: None,
-            collection: None,
-            branch: None,
-            embed: None,
+            path: Some("x".into()),
+            ..WikiEntry::default()
         };
         reg.add("a", entry.clone()).unwrap();
         assert!(reg.add("a", entry).is_err());

@@ -1201,7 +1201,7 @@ fn draw_guidelines_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &Th
     let refs_count = app.loaded.refs.refs.len();
     lines.push(Line::from(vec![
         Span::styled("Offline Refs:     ", theme.muted),
-        Span::styled(format!("{refs_count} tracked in refs.toml"), theme.base),
+        Span::styled(format!("{refs_count} tracked in wikis.toml"), theme.base),
     ]));
     lines.push(Line::from(""));
 
@@ -1314,7 +1314,7 @@ fn draw_refs_list(
         let empty_lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "No references tracked in refs.toml",
+                "No reference repositories in wikis.toml",
                 theme.muted,
             )),
             Line::from(""),
@@ -1322,7 +1322,7 @@ fn draw_refs_list(
                 Span::styled("Press ", theme.muted),
                 Span::styled("e", theme.accent),
                 Span::styled(
-                    " to open refs.toml in $EDITOR and add repositories.",
+                    " to open wikis.toml and add an entry with a remote and no path.",
                     theme.muted,
                 ),
             ]),
@@ -1451,7 +1451,7 @@ fn draw_refs_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
                     actual.as_deref().unwrap_or("a detached HEAD")
                 ),
                 crate::domain::refs::RefConflict::Url { .. } => {
-                    "different URLs in refs.toml and clone".to_string()
+                    "different URLs in wikis.toml and clone".to_string()
                 }
             };
             lines.push(Line::from(vec![
@@ -1536,7 +1536,7 @@ fn draw_refs_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &Theme) {
     ]));
     lines.push(Line::from(vec![
         Span::styled("  e / E      ", theme.accent),
-        Span::styled("Open refs.toml in configured $EDITOR", theme.base),
+        Span::styled("Open wikis.toml in configured $EDITOR", theme.base),
     ]));
     lines.push(Line::from(vec![
         Span::styled("  s          ", theme.accent),

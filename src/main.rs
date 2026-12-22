@@ -124,7 +124,8 @@ enum Command {
         #[command(subcommand)]
         action: ProjectAction,
     },
-    /// LLM wikis (`wikis.toml`): markdown vaults indexed by `qmd` so agents can search them.
+    /// LLM wikis (`wikis.toml`): markdown vaults and cache-managed reference repositories (the
+    /// former `refs.toml`) indexed by `qmd` so agents can search them.
     Wiki {
         #[command(subcommand)]
         action: WikiAction,
@@ -146,16 +147,22 @@ enum Command {
 enum WikiAction {
     /// List the registered wikis.
     List,
-    /// Register a wiki in wikis.toml (maga never clones anywhere by itself).
+    /// Register a wiki in wikis.toml. With `--path` it is your vault (maga never clones anywhere
+    /// by itself); with only `--remote` maga clones it into its refs cache on `maga wiki sync`.
     Add {
         name: String,
-        /// Local clone of the vault.
+        /// Local clone of the vault. Omit it (and give `--remote`) for a cache-managed
+        /// reference repository.
         #[arg(long)]
-        path: String,
-        /// Git URL, used only by `maga wiki clone`.
+        path: Option<String>,
+        /// Git URL: used by `maga wiki clone` for a vault, tracked by a cache-managed entry.
         #[arg(long)]
         remote: Option<String>,
-        /// Folder with the notes inside the clone [default: content].
+        /// What the repository is.
+        #[arg(long)]
+        description: Option<String>,
+        /// Folder with the notes inside the clone [default: content, or the repository root for
+        /// a cache-managed entry].
         #[arg(long)]
         content_dir: Option<String>,
         /// qmd collection name [default: the wiki name].
@@ -171,16 +178,17 @@ enum WikiAction {
     /// pending embeddings without changing anything.
     Check { name: Option<String> },
     /// Register the qmd collection if missing, `qmd update`, then `qmd embed` when pending.
+    /// Cache-managed entries are cloned or updated first and excluded from unscoped queries.
     Sync {
         name: Option<String>,
-        /// First `git pull --ff-only`, only when the working tree is clean.
+        /// First `git pull --ff-only`, only when the working tree is clean (vaults only).
         #[arg(long)]
         pull: bool,
         /// Same as `maga wiki check`.
         #[arg(long)]
         check: bool,
     },
-    /// `git clone` the wiki's `remote` into its `path`.
+    /// `git clone` the wiki's `remote` into its `path` (a cache-managed entry: its cache clone).
     Clone { name: String },
     /// Print the vault's note types, locations and rules (from `.maga/wiki.toml`), as an agent
     /// sees them through `wiki_describe`.
@@ -699,12 +707,17 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
     };
     let enabled = loaded.config.tools.enabled_harnesses();
     let claude_json = paths.effective_claude_path(&loaded.config);
+    let wikis = match domain::wiki::registered_names(paths) {
+        Ok(w) => w,
+        Err(e) => return fail(e),
+    };
     let inputs = project::Inputs {
         registry: &loaded.mcp.mcps,
         profiles: &loaded.profiles,
         enabled: &enabled,
         exe: &exe,
         claude_json: &claude_json,
+        wikis: &wikis,
     };
     if let ProjectAction::Init { profile, force } = &action {
         let root = project::init_root(&cwd);
@@ -857,14 +870,14 @@ fn wiki_rules_for<R>(
 
 /// `maga wiki ...`: returns the process exit code.
 fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
-    use crate::domain::wiki::{self, WikiEntry, WikisRegistry};
+    use crate::domain::wiki::{self, WikiEntry};
     use crate::domain::wiki_rules;
     let fail = |e: String| {
         eprintln!("\x1b[1;31m✗ maga wiki:\x1b[0m {e}");
         3
     };
     let file = wiki::wikis_path(paths);
-    let mut registry = match WikisRegistry::load(&file) {
+    let mut registry = match wiki::load_registry(paths) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -882,8 +895,13 @@ fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
                     .as_deref()
                     .map(|r| format!(", remote {r}"))
                     .unwrap_or_default();
+                let kind = if e.is_cache_managed() {
+                    ", reference"
+                } else {
+                    ""
+                };
                 println!(
-                    "  {name:<16} {}  [collection {}{remote}]",
+                    "  {name:<16} {}  [collection {}{kind}{remote}]",
                     e.root().display(),
                     e.collection_name(name),
                 );
@@ -894,26 +912,34 @@ fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
             name,
             path,
             remote,
+            description,
             content_dir,
             collection,
             branch,
             no_embed,
         } => {
-            let path = if path.starts_with('~') {
-                path
-            } else {
-                match std::path::absolute(&path) {
-                    Ok(p) => p.to_string_lossy().into_owned(),
+            let path = match path {
+                Some(p) if !p.starts_with('~') => match std::path::absolute(&p) {
+                    Ok(p) => Some(p.to_string_lossy().into_owned()),
                     Err(e) => return fail(format!("bad path: {e}")),
-                }
+                },
+                other => other,
             };
+            if path.is_none() && remote.is_none() {
+                return fail(
+                    "give `--path` (your vault) or `--remote` (a reference repository maga clones)"
+                        .into(),
+                );
+            }
             let entry = WikiEntry {
                 path,
                 remote,
+                description,
                 content_dir,
                 collection,
                 branch,
                 embed: no_embed.then_some(false),
+                cache_dir: None,
             };
             match registry
                 .add(&name, entry)

@@ -99,6 +99,10 @@ pub struct WikiEntry {
     pub collection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Glob of the files qmd indexes, applied when the collection is first registered
+    /// (default `**/*.md`; use `**/*.{md,mdx}` for documentation sites written in MDX).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
     /// Generate embeddings after indexing (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed: Option<bool>,
@@ -680,6 +684,7 @@ pub fn sync(name: &str, entry: &WikiEntry, pull: bool) -> Result<SyncOutcome, St
     match collection_block(&list, &collection) {
         None => {
             let dir = content.to_string_lossy().into_owned();
+            let mask = entry.mask.as_deref().unwrap_or(MASK);
             qmd(
                 &root,
                 &[
@@ -689,11 +694,11 @@ pub fn sync(name: &str, entry: &WikiEntry, pull: bool) -> Result<SyncOutcome, St
                     "--name",
                     &collection,
                     "--mask",
-                    MASK,
+                    mask,
                 ],
             )?;
             applied.push(format!(
-                "qmd collection add {dir} --name {collection} --mask \"{MASK}\""
+                "qmd collection add {dir} --name {collection} --mask \"{mask}\""
             ));
         }
         Some(block) => {

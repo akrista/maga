@@ -938,6 +938,7 @@ fn run_wiki_command(paths: &StoragePaths, action: WikiAction) -> i32 {
                 content_dir,
                 collection,
                 branch,
+                mask: None,
                 embed: no_embed.then_some(false),
                 cache_dir: None,
             };

@@ -201,6 +201,7 @@ embed = true              # default
 [wikis.pangolin]          # no path: a reference repository maga clones and keeps current
 remote = "https://github.com/fosrl/docs-v2"
 branch = "main"           # optional: sync switches the clone to it
+mask = "**/*.{md,mdx}"    # optional: files qmd indexes (default "**/*.md"); read when the collection is first registered
 description = "Pangolin documentation"
 ```
 

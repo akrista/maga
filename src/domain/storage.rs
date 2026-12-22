@@ -432,29 +432,6 @@ pub fn write_secret_files(dir: &Path, vars: &BTreeMap<String, String>) -> Result
     Ok(())
 }
 
-/// Appends any missing `entries` to `<dir>/.gitignore` (creating it) so local files stay untracked.
-pub fn ensure_gitignore(dir: &Path, entries: &[&str]) -> Result<(), String> {
-    let path = dir.join(".gitignore");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let missing: Vec<&str> = entries
-        .iter()
-        .copied()
-        .filter(|e| !existing.lines().any(|l| l.trim() == *e))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let mut content = existing;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
-    }
-    for entry in missing {
-        content.push_str(entry);
-        content.push('\n');
-    }
-    fs::write(&path, content).map_err(|e| format!("Failed to write {}: {e}", path.display()))
-}
-
 pub fn expand_tilde(path_str: &str) -> PathBuf {
     if let Some(rest) = path_str
         .strip_prefix("~/")
@@ -819,15 +796,6 @@ impl LoadedConfigs {
         if !local.is_empty() || paths.settings_local_toml.exists() {
             write_atomic_with_backup(&paths.settings_local_toml, &local)?;
         }
-        if let (Some(dir), Some(local_name)) = (
-            paths.settings_toml.parent(),
-            paths
-                .settings_local_toml
-                .file_name()
-                .and_then(|n| n.to_str()),
-        ) {
-            ensure_gitignore(dir, &[local_name, ".env.local", "secrets/", "*.bak"])?;
-        }
         let legacy = &paths.legacy_config_toml;
         if legacy != &paths.settings_toml && legacy.exists() {
             let mut bak = legacy.as_os_str().to_os_string();
@@ -911,9 +879,6 @@ impl LoadedConfigs {
         if !new_secrets.is_empty() {
             let dotenv = paths.maga_dotenv_path();
             upsert_dotenv(&dotenv, &new_secrets)?;
-            if let Some(dir) = dotenv.parent() {
-                ensure_gitignore(dir, &[".env.local"])?;
-            }
         }
         let env_ref = &env_owned;
 
@@ -1057,7 +1022,6 @@ impl LoadedConfigs {
             secret_literals.insert(HarnessKind::OpenCode, literal);
             if !values.is_empty() {
                 write_secret_files(&secrets_dir, &values)?;
-                ensure_gitignore(&paths.maga_dir(), &["secrets/"])?;
             }
             let opencode_str = self.opencode.to_json_string(&opencode_servers)?;
             let opencode_path = paths.effective_opencode_path(&self.config);
@@ -1851,8 +1815,6 @@ url = "https://mcp.docs.astro.build/mcp"
         let env_local = fs::read_to_string(dir.path().join(".env.local")).unwrap();
         assert!(env_local.contains("# mine\nOTHER=1\n"));
         assert!(env_local.contains("API_AUTHORIZATION=\"sk-live-123\""));
-        let gitignore = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
-        assert!(gitignore.lines().any(|l| l == ".env.local"));
 
         // The export stays enabled (reference resolves) and a second sync is a no-op.
         assert!(claude.contains("\"enabled\"") || !claude.contains("\"disabled\": true"));
@@ -1974,14 +1936,6 @@ url = "https://mcp.docs.astro.build/mcp"
         assert!(local.contains("D:/work/claude.json") && local.contains("nvim.exe"));
         assert!(dir.path().join("config.toml.bak").exists());
 
-        let gitignore = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
-        for entry in ["settings.local.toml", ".env.local", "*.bak"] {
-            assert!(
-                gitignore.lines().any(|l| l == entry),
-                "{entry} in {gitignore}"
-            );
-        }
-
         // Layering the two files reproduces the original effective config.
         let reloaded = LoadedConfigs::load(&paths).expect("reload");
         assert_eq!(reloaded.config, loaded.config);
@@ -2038,11 +1992,6 @@ url = "https://mcp.docs.astro.build/mcp"
         assert_eq!(
             read(&dir.path().join("secrets").join("MAGA_TEST_TOKEN")),
             "tok-123"
-        );
-        assert!(
-            read(&dir.path().join(".gitignore"))
-                .lines()
-                .any(|l| l == "secrets/")
         );
 
         // No documented mechanism: literal in the harness's own local config, and reported.

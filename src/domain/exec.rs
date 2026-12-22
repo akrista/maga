@@ -8,6 +8,7 @@
 //! spawned directly, so values are passed as plain arguments and environment variables.
 
 use crate::domain::model::{McpRegistry, McpServerConfig, Transport, extract_placeholders};
+use crate::domain::secrets::is_exec_stub;
 use crate::domain::storage::StoragePaths;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -206,6 +207,17 @@ pub fn load_launch(paths: &StoragePaths, name: &str) -> Result<Launch, ExecError
             format!("server `{name}` not found in {}", paths.mcp_toml.display()),
         )
     })?;
+    // A `maga exec <name>` stub has no real command: launching it would start maga again, forever.
+    if is_exec_stub(server, name) {
+        return Err(ExecError::new(
+            EXIT_CONFIG,
+            format!(
+                "server `{name}` in {} is itself a `maga exec {name}` stub, not a real definition: \
+                 restore its command/url from a backup (mcp.toml.bak*)",
+                paths.mcp_toml.display()
+            ),
+        ));
+    }
     let env = load_env(paths, server);
     match server.transport {
         Transport::Http => resolve_remote(server, &env).map(Launch::Http),
@@ -574,5 +586,20 @@ mod tests {
             find_program(&data.to_string_lossy(), &[], &exts),
             Some(data)
         );
+    }
+    #[test]
+    fn a_stub_registered_as_canonical_is_refused_instead_of_launching_maga_forever() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = StoragePaths::in_dir(dir.path());
+        std::fs::write(
+            &paths.mcp_toml,
+            "[mcps.Jira]\nenabled = true\ntransport = \"stdio\"\ncommand = \"maga\"\nargs = [\"exec\", \"Jira\"]\n",
+        )
+        .unwrap();
+        let err = load_launch(&paths, "Jira")
+            .err()
+            .expect("stub must be refused");
+        assert_eq!(err.code, EXIT_CONFIG);
+        assert!(err.message.contains("stub"), "{err}");
     }
 }

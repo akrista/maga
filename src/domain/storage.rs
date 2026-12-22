@@ -567,6 +567,11 @@ impl LoadedConfigs {
                         };
                     }
                 }
+                // A stub whose canonical server is gone carries no definition: importing it would
+                // make `maga exec <name>` launch itself, so it is left alone.
+                servers.retain(|name, server| {
+                    !is_exec_stub(server, name) || self.mcp.mcps.contains_key(name)
+                });
                 (k, servers)
             })
             .collect()
@@ -2445,6 +2450,31 @@ url = "https://mcp.docs.astro.build/mcp"
             fs::read_to_string(&paths.grok_toml)
                 .unwrap()
                 .contains(FAKE_SECRET)
+        );
+    }
+    #[test]
+    fn exec_stub_without_a_canonical_server_is_not_imported_from_a_harness() {
+        let mut loaded = LoadedConfigs::default();
+        loaded.mcp.mcps.insert(
+            "known".to_string(),
+            McpServerConfig::new_stdio("known-cmd", vec![]),
+        );
+        for name in ["known", "orphan"] {
+            loaded.claude.servers.insert(
+                name.to_string(),
+                crate::domain::secrets::exec_stub(name, "maga"),
+            );
+        }
+        let claude = loaded
+            .enabled_harness_servers()
+            .into_iter()
+            .find(|(kind, _)| *kind == HarnessKind::Claude)
+            .map(|(_, servers)| servers)
+            .expect("claude is enabled by default");
+        assert_eq!(claude["known"].command.as_deref(), Some("known-cmd"));
+        assert!(
+            !claude.contains_key("orphan"),
+            "orphan stub must not become canonical"
         );
     }
 }

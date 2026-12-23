@@ -39,6 +39,10 @@ pub struct Privacy {
     /// Folders agents may never write to, relative to the wiki path.
     #[serde(default)]
     pub forbidden_write_roots: Vec<String>,
+    /// Files or folders `rules-check` skips (for example docs that explain where private notes
+    /// go), relative to the wiki path. Never loosens what agents may write.
+    #[serde(default)]
+    pub check_exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -250,6 +254,11 @@ impl Rules {
                     bad.push("forbidden_write_roots: the wiki root cannot be forbidden".into())
                 }
                 Err(e) => bad.push(format!("forbidden_write_roots: {e}")),
+            }
+        }
+        for raw in &self.privacy.check_exclude {
+            if let Err(e) = norm_rel(raw) {
+                bad.push(format!("check_exclude: {e}"));
             }
         }
         let allowed_dir = |what: &str, raw: &str, must_be_private: bool, bad: &mut Vec<String>| {
@@ -957,6 +966,12 @@ pub fn existing_leaks(entry: &WikiEntry, rules: &Rules) -> Result<Vec<String>, S
     let private_root = rules.private_root()?;
     let content_rel = norm_rel(entry.content_dir.as_deref().unwrap_or("content"))?;
     let root = entry.root();
+    let excluded: Vec<String> = rules
+        .privacy
+        .check_exclude
+        .iter()
+        .filter_map(|r| norm_rel(r).ok())
+        .collect();
     let mut found = Vec::new();
     let mut stack = vec![entry.content_path()];
     while let Some(dir) = stack.pop() {
@@ -971,6 +986,10 @@ pub fn existing_leaks(entry: &WikiEntry, rules: &Rules) -> Result<Vec<String>, S
                 .strip_prefix(&root)
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
+            let lower = rel.to_ascii_lowercase();
+            if excluded.iter().any(|e| under(&lower, e)) {
+                continue;
+            }
             if kind.is_dir() {
                 let skip = name.starts_with('.') || name == "node_modules";
                 if !skip && !under(&rel.to_ascii_lowercase(), &private_root) {
@@ -1315,6 +1334,18 @@ mod tests {
         fs::write(content.join("private/b.md"), "[[private/y]]\n").unwrap();
         let found = existing_leaks(&v.entry, &v.rules).unwrap();
         assert_eq!(found, vec!["content/a.md:2: private/x]] here".to_string()]);
+    }
+
+    #[test]
+    fn existing_leaks_skip_excluded_paths() {
+        let mut v = vault();
+        let content = v._dir.path().join("content");
+        fs::create_dir_all(content.join("docs")).unwrap();
+        fs::write(content.join("docs/guide.md"), "see [[private/x]]\n").unwrap();
+        fs::write(content.join("a.md"), "see [[private/x]]\n").unwrap();
+        v.rules.privacy.check_exclude = vec!["content/docs".into()];
+        let found = existing_leaks(&v.entry, &v.rules).unwrap();
+        assert_eq!(found, vec!["content/a.md:1: private/x]]".to_string()]);
     }
 
     #[test]

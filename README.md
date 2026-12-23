@@ -226,7 +226,7 @@ Agents in any project can create notes in a registered wiki through MCP without 
 
 | Section | Keys |
 | :--- | :--- |
-| `[privacy]` (required) | `private_root`: folder (relative to the wiki path) whose content is private. A note **outside** it may not link to or mention `private/` paths (`content/private/...` or `private/...`): the write is refused. `forbidden_write_roots`: folders never written. Everything must stay inside `content_dir`; hidden folders are refused |
+| `[privacy]` (required) | `private_root`: folder (relative to the wiki path) whose content is private. A note **outside** it may not link to or mention `private/` paths (`content/private/...` or `private/...`): the write is refused. `forbidden_write_roots`: folders never written. `check_exclude` (optional): files or folders `rules-check` skips, e.g. docs that explain where private notes go; it never loosens what agents may write. Everything must stay inside `content_dir`; hidden folders are refused |
 | `[[types]]` | `name` (lowercase-hyphens), `description` (one line), `public_dir` and/or `private_dir` (folder templates), `filename` (default `{slug}`, no extension), `default_visibility` (`public`/`private`; default private if `private_dir` exists), `required_frontmatter` (list), `template` (frontmatter defaults; the agent's `fields` win), `append_only` (an existing note only gets the body appended, never replaced) |
 | `[log]` | `path` (under `private_root`), `format` (default `## [{date}] {kind} | {title}`) |
 

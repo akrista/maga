@@ -2272,12 +2272,18 @@ impl App {
             }
         };
 
+        // Stubs resolved to the server they launch; raw entries would be adopted as definitions.
+        let fresh_servers = fresh.enabled_harness_servers();
         let mut live_harnesses = Vec::new();
         for kind in HarnessKind::ALL {
             if fresh.config.tools.is_enabled(kind) {
                 let h_path = paths.effective_harness_path(kind, &fresh.config);
                 let servers = if h_path.exists() {
-                    fresh.harness_servers(kind).clone()
+                    fresh_servers
+                        .iter()
+                        .find(|(k, _)| *k == kind)
+                        .map(|(_, m)| m.clone())
+                        .unwrap_or_default()
                 } else {
                     prev_canonical.clone()
                 };
@@ -4389,6 +4395,30 @@ mod tests {
         // And it automatically propagated to Claude Code's config on disk
         let reloaded = LoadedConfigs::load(&paths).expect("reload after refresh");
         assert!(reloaded.claude.servers.contains_key("ext-server"));
+    }
+
+    #[test]
+    fn refresh_from_disk_never_adopts_an_exec_stub_as_the_server_definition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = StoragePaths::in_dir(dir.path());
+        let mut initial = LoadedConfigs::default();
+        let alpha = McpServerConfig::new_http("https://alpha.example.com/mcp");
+        initial.mcp.mcps.insert("alpha".to_string(), alpha.clone());
+        let mut app = App::new(Some(paths.clone()), initial, 80, 24);
+
+        std::fs::write(
+            &paths.agy_json,
+            r#"{ "mcpServers": {
+                "alpha": { "command": "maga", "args": ["exec", "alpha"] },
+                "ghost": { "command": "maga", "args": ["exec", "ghost"] }
+            } }"#,
+        )
+        .expect("write stubs");
+        app.refresh_from_disk(false);
+
+        let reloaded = LoadedConfigs::load(&paths).expect("reload");
+        assert_eq!(reloaded.mcp.mcps["alpha"].url, alpha.url);
+        assert!(!reloaded.mcp.mcps.contains_key("ghost"));
     }
 
     #[test]

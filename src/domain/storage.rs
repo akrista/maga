@@ -902,6 +902,16 @@ impl LoadedConfigs {
         }
         let env_ref = &env_owned;
 
+        // Writing a stub as a definition would destroy the server: `exec` would launch itself.
+        if let Some(name) = canonical
+            .iter()
+            .find_map(|(name, s)| is_exec_stub(s, name).then_some(name))
+        {
+            return Err(format!(
+                "refusing to save: server `{name}` would be written as a `maga exec` stub"
+            ));
+        }
+
         self.mcp.mcps = canonical.clone();
 
         let mcp_str = self.mcp.to_toml_string()?;
@@ -2260,6 +2270,17 @@ url = "https://mcp.docs.astro.build/mcp"
         );
         assert!(!reloaded.sync_headless(&paths, false).expect("sync"));
         assert!(reloaded.exec_mode_report(&paths).is_empty());
+    }
+
+    #[test]
+    fn save_all_refuses_to_write_an_exec_stub_as_a_definition() {
+        let dir = tempdir().expect("create tempdir");
+        let (paths, mut loaded) = secret_fixture(dir.path());
+        let mut canonical = loaded.mcp.mcps.clone();
+        canonical.insert("db".into(), crate::domain::secrets::exec_stub("db", "maga"));
+
+        assert!(loaded.save_all(&paths, &canonical).is_err());
+        assert!(!paths.mcp_toml.exists());
     }
 
     #[test]

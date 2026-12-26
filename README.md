@@ -317,6 +317,10 @@ After a write maga runs `qmd update` if `qmd` is installed and the wiki's collec
 
 Reports what is installed, with versions where cheap: `git`, `bun`, `node`, `npx`, how the `skills` CLI would run (`bunx skills`, `npx -y skills` or `MAGA_SKILLS_CMD`; nothing is installed or executed), `qmd`, and the recommended `pandoc` and `defuddle`. Items become required when something needs them: `qmd` with registered wikis, the skills CLI with a `skills.toml`, `git` always, and the command of every enabled stdio MCP server (the Windows `cmd /c` wrapper is looked through; `.cmd`/`.exe` shims resolve via `PATHEXT`). The last line is a single install suggestion for everything missing (scoop on Windows, apt/curl elsewhere, `bun add -g` for qmd and defuddle). Exit 0 when no required item is missing, 1 otherwise, 3 on error. MCP: `doctor` (read).
 
+### Usage report (`maga usage [--days N]`)
+
+Read-only: calls and last use per MCP server and skill over the last N days (default 30), from Claude Code and GitHub Copilot session logs, including never used ones, so you know what to prune. Only names and dates are printed.
+
 ### Secret delivery (per harness)
 
 `~/.config/maga/.env.local` is the only place `maga` keeps secret values. When syncing, `${VAR}` references in `mcp.toml` are delivered like this (documentation checked 2026-11-27):

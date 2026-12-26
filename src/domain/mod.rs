@@ -18,5 +18,6 @@ pub mod skills;
 pub mod skills_bucket;
 pub mod storage;
 pub mod update;
+pub mod usage;
 pub mod wiki;
 pub mod wiki_rules;

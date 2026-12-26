@@ -134,6 +134,13 @@ enum Command {
     /// commands of enabled MCP servers). Never installs anything. Exit: 0 ok, 1 required item
     /// missing, 3 error.
     Doctor,
+    /// Calls and last use per MCP server and skill, from Claude Code and Copilot session logs,
+    /// including the never used ones. Read-only. Exit: 0 ok, 3 error.
+    Usage {
+        /// How many days back to count.
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
     /// Launch an MCP server from the registry with its secrets resolved. Stdio servers run with
     /// passthrough; remote (HTTP) servers are bridged to stdio (Streamable HTTP, JSON or SSE).
     Exec {
@@ -279,9 +286,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut project_action = None;
     let mut wiki_action = None;
     let mut doctor = false;
+    let mut usage_days = None;
     match cli.command.take() {
         Some(Command::Wiki { action }) => wiki_action = Some(action),
         Some(Command::Doctor) => doctor = true,
+        Some(Command::Usage { days }) => usage_days = Some(days),
         Some(Command::Project { action }) => project_action = Some(action),
         Some(Command::Exec { server }) => exec_server = Some(server),
         Some(Command::Skills { action }) => skills_action = Some(action),
@@ -401,6 +410,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if doctor {
         std::process::exit(run_doctor_command(&paths));
+    }
+
+    if let Some(days) = usage_days {
+        std::process::exit(run_usage_command(&paths, days));
     }
 
     if let Some(action) = project_action {
@@ -852,6 +865,22 @@ fn run_doctor_command(paths: &StoragePaths) -> i32 {
         }
         Err(e) => {
             eprintln!("\x1b[1;31m✗ maga doctor:\x1b[0m {e}");
+            3
+        }
+    }
+}
+
+/// `maga usage`: exit 0, or 3 on error.
+fn run_usage_command(paths: &StoragePaths, days: u32) -> i32 {
+    match crate::domain::usage::run(paths, days) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("\x1b[1;31m✗ maga usage:\x1b[0m {e}");
             3
         }
     }

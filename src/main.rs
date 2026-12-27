@@ -217,6 +217,17 @@ enum ProjectAction {
         #[arg(long)]
         force: bool,
     },
+    /// Install a skill in this project and record it in project.toml.
+    Add {
+        /// `owner/repo[@skill][#ref]`.
+        package: String,
+        /// Also save it in skills.toml with `global = false`, without asking.
+        #[arg(long, conflicts_with = "no_save")]
+        save: bool,
+        /// Do not save it in skills.toml, without asking.
+        #[arg(long)]
+        no_save: bool,
+    },
     /// Report drift between project.toml and the project's MCP files, skills and .gitignore
     /// without writing anything.
     Check,
@@ -753,6 +764,28 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
             cwd.display()
         ));
     };
+    if let ProjectAction::Add {
+        package,
+        save,
+        no_save,
+    } = &action
+    {
+        return match project::add(&root, &inputs, package) {
+            Ok(out) => {
+                for line in &out.applied {
+                    println!("  {line}");
+                }
+                if *no_save {
+                    return 0;
+                }
+                match offer_catalog(&paths.skills_toml, &out.entry, *save) {
+                    Ok(()) => 0,
+                    Err(e) => fail(e),
+                }
+            }
+            Err(e) => fail(e),
+        };
+    }
     let config = match project::ProjectConfig::load(&root) {
         Ok(c) => c,
         Err(e) => return fail(e),
@@ -793,8 +826,39 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
                 Err(e) => fail(e),
             }
         }
-        ProjectAction::Init { .. } => unreachable!("handled above"),
+        ProjectAction::Init { .. } | ProjectAction::Add { .. } => unreachable!("handled above"),
     }
+}
+
+/// Saves a skill added to a project in the catalog: with `--save`, or after a yes on a terminal.
+fn offer_catalog(
+    skills_toml: &std::path::Path,
+    entry: &domain::skills_bucket::BucketEntry,
+    save: bool,
+) -> Result<(), String> {
+    use crate::domain::skills_bucket::{in_catalog, save_to_catalog};
+    if in_catalog(skills_toml, &entry.source)? {
+        return Ok(());
+    }
+    if !save {
+        if !io::stdin().is_terminal() {
+            return Ok(());
+        }
+        eprint!(
+            "Save {} to the skills catalog (global = false)? [y/N] ",
+            entry.source
+        );
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+    save_to_catalog(skills_toml, entry)?;
+    println!("  saved in {} (global = false)", skills_toml.display());
+    Ok(())
 }
 
 /// `maga skills ...`: runs against the bucket and returns the process exit code.

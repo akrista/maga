@@ -8,6 +8,7 @@
 //! names = ["rockery-wiki"]        # optional filter; omit for every skill of the repo
 //! ref = "main"                    # optional branch, tag or commit; pinned entries never update
 //! harnesses = ["claude", "grok"]  # optional; default: every harness maga syncs
+//! global = false                  # optional; a saved catalog entry, not installed globally
 //! ```
 
 use crate::domain::model::HarnessKind;
@@ -36,6 +37,14 @@ pub struct BucketEntry {
     pub git_ref: Option<String>,
     #[serde(default)]
     pub harnesses: Option<Vec<String>>,
+    /// `false` = catalog entry kept for projects: `maga skills` neither installs nor requires it.
+    /// Ignored in `project.toml`.
+    #[serde(default = "yes")]
+    pub global: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn safe_word(s: &str, extra: &[char]) -> bool {
@@ -91,6 +100,27 @@ impl BucketEntry {
         Ok(())
     }
 
+    /// Whether `scope` must have this entry installed.
+    fn required(&self, scope: SkillScope) -> bool {
+        scope == SkillScope::Project || self.global
+    }
+
+    /// The entry as a `[[skills]]` table. Values are validated words, so plain quoting is safe.
+    pub(crate) fn to_toml(&self) -> String {
+        let mut out = format!("[[skills]]\nsource = \"{}\"\n", self.source);
+        if !self.names.is_empty() {
+            let names: Vec<String> = self.names.iter().map(|n| format!("\"{n}\"")).collect();
+            out.push_str(&format!("names = [{}]\n", names.join(", ")));
+        }
+        if let Some(r) = &self.git_ref {
+            out.push_str(&format!("ref = \"{r}\"\n"));
+        }
+        if !self.global {
+            out.push_str("global = false\n");
+        }
+        out
+    }
+
     /// Harnesses this entry targets: its own list, or every harness maga syncs.
     pub(crate) fn targets(&self, enabled: &[HarnessKind]) -> Vec<HarnessKind> {
         let wanted: Option<Vec<HarnessKind>> = self
@@ -139,6 +169,8 @@ pub struct Report {
     pub outdated: Vec<String>,
     /// Global skills with a recorded source that the bucket does not list (drift only if `strict`).
     pub unmanaged: Vec<String>,
+    /// Catalog-only (`global = false`) skills found installed globally (never drift).
+    pub catalog_installed: Vec<String>,
     /// Why the upstream check could not run, if it failed (not drift).
     pub outdated_error: Option<String>,
     pub strict: bool,
@@ -173,6 +205,10 @@ impl Report {
             },
             &self.unmanaged,
         );
+        group(
+            "installed globally but global = false (ignored)",
+            &self.catalog_installed,
+        );
         if let Some(e) = &self.outdated_error {
             out.push(format!("  upstream check skipped: {e}"));
         }
@@ -193,7 +229,7 @@ pub fn compare(
         ..Report::default()
     };
     let mut managed: BTreeSet<&str> = BTreeSet::new();
-    for entry in &bucket.entries {
+    for entry in bucket.entries.iter().filter(|e| e.required(scope)) {
         let targets = entry.targets(enabled);
         let matching: Vec<&InstalledSkill> = installed
             .iter()
@@ -229,11 +265,20 @@ pub fn compare(
             }
         }
     }
-    report.unmanaged = installed
+    for skill in installed
         .iter()
         .filter(|s| s.scope() == scope && s.source.is_some() && !managed.contains(s.name.as_str()))
-        .map(|s| s.name.clone())
-        .collect();
+    {
+        let in_catalog = bucket
+            .entries
+            .iter()
+            .any(|e| !e.required(scope) && e.selects(skill, scope));
+        if in_catalog {
+            report.catalog_installed.push(skill.name.clone());
+        } else {
+            report.unmanaged.push(skill.name.clone());
+        }
+    }
     report
 }
 
@@ -276,10 +321,9 @@ fn snapshot(
     scope: SkillScope,
 ) -> Result<(Report, Vec<InstalledSkill>), String> {
     let installed = skills::list_installed(cwd)?;
-    let any_unpinned_installed = bucket
-        .entries
-        .iter()
-        .any(|e| e.git_ref.is_none() && installed.iter().any(|s| e.selects(s, scope)));
+    let any_unpinned_installed = bucket.entries.iter().any(|e| {
+        e.required(scope) && e.git_ref.is_none() && installed.iter().any(|s| e.selects(s, scope))
+    });
     let (updates, outdated_error) = if any_unpinned_installed {
         match upstream_updates(cwd, scope) {
             Ok(u) => (u, None),
@@ -309,14 +353,14 @@ fn global_flag(scope: SkillScope) -> Option<String> {
 }
 
 /// CLI invocations that make the installed state match the bucket.
-fn actions(
+pub(crate) fn actions(
     bucket: &Bucket,
     installed: &[InstalledSkill],
     enabled: &[HarnessKind],
     scope: SkillScope,
 ) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    for entry in &bucket.entries {
+    for entry in bucket.entries.iter().filter(|e| e.required(scope)) {
         let targets = entry.targets(enabled);
         let matching: Vec<&InstalledSkill> = installed
             .iter()
@@ -362,6 +406,42 @@ fn actions(
             }
         }
     }
+    out
+}
+
+/// Saves `entry` in skills.toml with `global = false`, appending so the file's comments and
+/// layout stay. `Ok(false)` if its source is already listed.
+pub fn save_to_catalog(path: &Path, entry: &BucketEntry) -> Result<bool, String> {
+    if in_catalog(path, &entry.source)? {
+        return Ok(false);
+    }
+    let mut saved = entry.clone();
+    saved.global = false;
+    let text = appended(&std::fs::read_to_string(path).unwrap_or_default(), &saved);
+    Bucket::parse(&text)?;
+    crate::domain::storage::write_atomic_with_backup(path, &text)?;
+    Ok(true)
+}
+
+/// Whether skills.toml already lists `source` (a missing file lists nothing).
+pub fn in_catalog(path: &Path, source: &str) -> Result<bool, String> {
+    Ok(path.exists()
+        && Bucket::load(path)?
+            .entries
+            .iter()
+            .any(|e| e.source == source))
+}
+
+/// `text` with `entry` added as a last table.
+pub(crate) fn appended(text: &str, entry: &BucketEntry) -> String {
+    let mut out = text.to_string();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str(&entry.to_toml());
     out
 }
 
@@ -531,6 +611,26 @@ mod tests {
         );
         assert_eq!(calls[1], ["remove", "-s", "c", "-g", "-y", "-a", "grok"]);
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn non_global_entries_are_a_catalog_reported_but_never_installed_or_removed() {
+        let bucket = Bucket::parse(
+            "strict=true\n[[skills]]\nsource='o/r'\nglobal=false\nharnesses=['claude']\n\
+             [[skills]]\nsource='p/q'\nglobal=false\n",
+        )
+        .unwrap();
+        let skills = vec![installed("a", "o/r", &["Claude Code", "Grok Build"])];
+        let r = compare(
+            &bucket,
+            &skills,
+            &BOTH,
+            &BTreeSet::new(),
+            SkillScope::Global,
+        );
+        assert_eq!(r.catalog_installed, ["a"]);
+        assert!(!r.is_drift(), "{r:?}");
+        assert!(actions(&bucket, &skills, &BOTH, SkillScope::Global).is_empty());
     }
 
     #[test]

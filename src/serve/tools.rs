@@ -471,6 +471,7 @@ fn report_json(report: &skills_bucket::Report) -> Value {
         "linked_but_not_wanted": report.extra_links,
         "outdated": report.outdated,
         "unmanaged": report.unmanaged,
+        "catalog_installed": report.catalog_installed,
         "strict": report.strict,
         "upstream_check_error": report.outdated_error,
     })

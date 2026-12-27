@@ -126,7 +126,7 @@ pub struct Inputs<'a> {
     pub wikis: &'a BTreeSet<String>,
 }
 
-/// `owner/repo[@skill][#ref]` as used by profile `skills` lists.
+/// `owner/repo[@skill][#ref]` as used by profile `skills` lists and `maga project add`.
 fn parse_skill_spec(spec: &str) -> Result<BucketEntry, String> {
     let (rest, git_ref) = match spec.split_once('#') {
         Some((r, g)) => (r, Some(g.to_string())),
@@ -141,10 +141,11 @@ fn parse_skill_spec(spec: &str) -> Result<BucketEntry, String> {
         names,
         git_ref,
         harnesses: None,
+        global: true,
     };
     entry
         .validate()
-        .map_err(|e| format!("profile skill '{spec}': {e}"))?;
+        .map_err(|e| format!("skill '{spec}': {e}"))?;
     Ok(entry)
 }
 
@@ -922,6 +923,64 @@ pub fn sync(
     }
     let report = check(root, project, inputs)?;
     Ok(ProjectOutcome { applied, report })
+}
+
+// ---------------------------------------------------------------------------------------------
+// add
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct AddOutcome {
+    pub entry: BucketEntry,
+    /// Human-readable actions taken (`skills` call, project.toml).
+    pub applied: Vec<String>,
+}
+
+/// Installs `spec` at project scope and records it in project.toml (appended, so comments and
+/// layout stay). Nothing is recorded if the install fails.
+pub fn add(root: &Path, inputs: &Inputs, spec: &str) -> Result<AddOutcome, String> {
+    let entry = parse_skill_spec(spec)?;
+    let path = root.join(PROJECT_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let project = ProjectConfig::parse(&text)?;
+    let same_source = || project.skills.iter().filter(|e| e.source == entry.source);
+    if same_source().any(|e| e.git_ref != entry.git_ref) {
+        return Err(format!(
+            "project.toml already lists {} with another ref; edit it there",
+            entry.source
+        ));
+    }
+    let listed = same_source().any(|e| {
+        e.names.is_empty()
+            || (!entry.names.is_empty() && entry.names.iter().all(|n| e.names.contains(n)))
+    });
+    let updated = skills_bucket::appended(&text, &entry);
+    if !listed {
+        // Fails before installing if the file cannot take another table (`skills = []`).
+        ProjectConfig::parse(&updated)?;
+    }
+
+    let harnesses = resolve(&project, inputs)?.harnesses;
+    let bucket = Bucket {
+        strict: false,
+        entries: vec![entry.clone()],
+    };
+    let calls = skills_bucket::actions(&bucket, &[], &harnesses, SkillScope::Project);
+    if calls.is_empty() {
+        return Err("no harness is enabled for this project".into());
+    }
+    let mut applied = Vec::new();
+    for args in &calls {
+        skills::run_skills(args, root)?;
+        applied.push(format!("ran: skills {}", args.join(" ")));
+    }
+    if !listed {
+        std::fs::write(&path, updated)
+            .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+        applied.push(format!("recorded in {PROJECT_FILE}"));
+    }
+    Ok(AddOutcome { entry, applied })
 }
 
 // ---------------------------------------------------------------------------------------------

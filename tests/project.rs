@@ -318,6 +318,34 @@ fn init_scaffolds_from_installed_skills_and_existing_files_then_refuses_to_overw
 }
 
 #[test]
+fn add_installs_records_and_saves_to_the_catalog_only_when_asked() {
+    let project = "# keep me\n[mcps]\ninclude = [\"docs\"] # and me\n";
+    let f = Fixture::new(Some(project), false);
+    // Not a terminal and no flag: nothing goes to the catalog.
+    let o = f.run(&["project", "add", "o/r@a#v1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(f.calls().contains("add o/r#v1 -y -s a -a"), "{}", f.calls());
+    assert!(!f.calls().contains(" -g"), "{}", f.calls());
+    let written = f.read(".maga/project.toml");
+    assert!(written.starts_with(project), "{written}");
+    assert!(
+        written.ends_with("[[skills]]\nsource = \"o/r\"\nnames = [\"a\"]\nref = \"v1\"\n"),
+        "{written}"
+    );
+    assert!(!f.path("skills.toml").exists());
+
+    std::fs::write(f.path("skills.toml"), "# mine\n").unwrap();
+    let o = f.run(&["project", "add", "o/r@a#v1", "--save"]);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert_eq!(f.read(".maga/project.toml"), written, "not recorded twice");
+    let catalog = std::fs::read_to_string(f.path("skills.toml")).unwrap();
+    assert!(
+        catalog.starts_with("# mine\n") && catalog.ends_with("global = false\n"),
+        "{catalog}"
+    );
+}
+
+#[test]
 fn missing_or_invalid_project_file_exits_3() {
     let none = Fixture::new(None, false);
     let o = none.run(&["project", "check"]);

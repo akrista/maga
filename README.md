@@ -121,6 +121,10 @@ source = "akrista/rockery"      # owner/repo
 names = ["rockery-wiki"]        # optional filter; omit for every skill in the repo
 ref = "main"                    # optional branch, tag or commit; pinned entries are never updated
 harnesses = ["claude", "grok"]  # optional; default: every harness enabled in settings.toml
+
+[[skills]]
+source = "owner/repo"
+global = false                  # optional (default true): saved for projects, not installed globally
 ```
 
 ```bash
@@ -131,6 +135,7 @@ maga skills update             # same as `sync --update`
 ```
 
 - Drift = **missing** (not installed), **not linked** for a wanted harness, **linked but not wanted**, **outdated** (from `skills check -g`, unpinned entries only). Skills outside the bucket are reported as *unmanaged* and are never removed.
+- **Catalog**: `global = false` entries are a saved list for later use in projects. `check` and `sync` neither require nor install, relink or update them. One that is installed globally anyway is reported (never drift, even with `strict`) and left alone. maga 0.14.2 and older reject the `global` key.
 - Everything goes through `bunx skills` / `npx -y skills` (override with `MAGA_SKILLS_CMD`); without bun or Node, maga exits 3 with a clear message. Global scope only.
 - MCP: `check_skills_bucket` (read) and `sync_skills_bucket` (needs `MAGA_MCP_MUTATIONS=1`; optional `update`). Override the file with `--skills-config`.
 
@@ -140,12 +145,11 @@ Everything above is global. Run `maga project ...` inside a repository (any subf
 
 ```toml
 profile = "work"                # optional: a reusable set from profiles.toml
+wikis = ["rockery"]             # optional hint for agents: wikis worth searching here
 
 [mcps]
 include = ["context7", "db-*"]  # names or globs from the global registry (mcp.toml)
 exclude = ["spotify"]
-
-wikis = ["rockery"]            # optional hint for agents: wikis worth searching here
 
 [harnesses]
 grok = false                    # opt a harness out of this project (MCP files and skills)
@@ -156,6 +160,8 @@ names = ["a-skill"]
 ref = "v1.2"                    # pinned entries never update
 ```
 
+`maga project add <owner/repo[@skill][#ref]>` installs a skill at project scope and appends it to `project.toml`, keeping the file's comments and layout (nothing is recorded if the install fails). If the source is not in `skills.toml`, maga offers to save it there with `global = false`: it asks `y/N` on a terminal, `--save` / `--no-save` answer in advance, and without a terminal or a flag nothing is saved. `maga project sync --update` keeps it up to date like any other project skill.
+
 `wikis` is only a hint for agents: `maga project check` notes names that are not registered in `wikis.toml`, and `sync` ignores the list.
 
 `profiles.toml` profiles are now reusable sets: `mcps = [...]` (alias of the older `include`, which keeps working), `exclude`, and `skills = ["owner/repo", "owner/repo@skill", "owner/repo#ref"]`. A project entry for the same skill source replaces the profile's. A profile with no `mcps`/`include` adds no servers to a project.
@@ -163,6 +169,7 @@ ref = "v1.2"                    # pinned entries never update
 ```bash
 maga project init [--profile NAME]   # scaffold project.toml from the project's installed skills and MCP files
 maga project check                   # drift report, read-only; exit 0 converged, 1 drift, 3 error
+maga project add owner/repo@skill    # install a skill here and record it (--save / --no-save)
 maga project sync [--update]         # write MCP files, git-ignore them, install/link skills (`sync --check` = `check`)
 ```
 

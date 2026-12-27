@@ -2,6 +2,7 @@
 //! activation. maga never touches `~/.agents/skills` or the harness skill dirs itself; the
 //! CLI owns the canonical copy and the per-agent links.
 
+use crate::domain::doctor::which;
 use crate::domain::model::HarnessKind;
 use serde::Deserialize;
 use std::path::Path;
@@ -196,18 +197,26 @@ pub fn run_skills(args: &[String], cwd: &Path) -> Result<String, String> {
     Err(format!(
         "skills {}: {}",
         args.first().map_or("", |s| s),
-        last_line(&text)
+        error_tail(&text)
     ))
 }
 
-/// Last meaningful line of CLI output, without box-drawing decoration.
-pub fn last_line(text: &str) -> String {
-    strip_ansi(text)
+/// Last meaningful lines of CLI output, without box-drawing decoration. One line is not enough:
+/// runtimes print the cause first and end with their own version banner.
+pub fn error_tail(text: &str) -> String {
+    let clean = strip_ansi(text);
+    let mut lines: Vec<&str> = clean
         .lines()
         .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "│■╰▶".contains(c)))
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("unknown error")
-        .to_string()
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(5)
+        .collect();
+    if lines.is_empty() {
+        return "unknown error".to_string();
+    }
+    lines.reverse();
+    lines.join(" | ")
 }
 
 /// Like [`run_skills`] but a non-zero exit is not an error: returns `(success, output)`, where
@@ -224,17 +233,13 @@ pub fn run_skills_status(args: &[String], cwd: &Path) -> Result<(bool, String), 
         Ok(custom) if !custom.trim().is_empty() => {
             custom.split_whitespace().map(String::from).collect()
         }
-        _ if Command::new("bunx").arg("--version").output().is_ok() => {
-            vec!["bunx".into(), "skills".into()]
-        }
-        _ => vec![
-            if cfg!(windows) { "npx.cmd" } else { "npx" }.into(),
-            "-y".into(),
-            "skills".into(),
-        ],
+        _ if which("bunx").is_some() => vec!["bunx".into(), "skills".into()],
+        _ => vec!["npx".into(), "-y".into(), "skills".into()],
     };
 
-    let output = Command::new(&launcher[0])
+    // Windows only finds `.exe` by bare name; `which` also resolves `npx` to `npx.cmd`.
+    let program = which(&launcher[0]).unwrap_or_else(|| launcher[0].clone().into());
+    let output = Command::new(program)
         .args(&launcher[1..])
         .args(args)
         .current_dir(cwd)
@@ -299,6 +304,16 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_tail_keeps_the_cause_above_the_runtime_banner() {
+        let out = "error: Cannot find module 'nostics'\n\nBun v1.5.0 (Windows x64)\n";
+        assert_eq!(
+            error_tail(out),
+            "error: Cannot find module 'nostics' | Bun v1.5.0 (Windows x64)"
+        );
+        assert_eq!(error_tail(""), "unknown error");
+    }
 
     fn skill(source: Option<&str>, scope: &str) -> InstalledSkill {
         InstalledSkill {

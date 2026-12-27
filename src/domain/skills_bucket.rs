@@ -310,7 +310,7 @@ fn upstream_updates(cwd: &Path, scope: SkillScope) -> Result<BTreeSet<String>, S
     if ok || !found.is_empty() || stdout.contains("can be updated") {
         Ok(found)
     } else {
-        Err(skills::last_line(&stdout))
+        Err(skills::error_tail(&stdout))
     }
 }
 

@@ -204,7 +204,8 @@ pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, Str
         .filter(|n| is_excluded(n))
         .cloned()
         .collect();
-    servers.retain(|n| inputs.registry[n].enabled && !is_excluded(n));
+    // Selecting a server is what turns it on here: `enabled` only covers the global scope.
+    servers.retain(|n| !is_excluded(n));
 
     let mut entries = project.skills.clone();
     for spec in profile.iter().flat_map(|p| &p.skills) {
@@ -442,7 +443,8 @@ fn plan_files(root: &Path, resolved: &Resolved, inputs: &Inputs) -> Result<Vec<F
         let mut desired = BTreeMap::new();
         for name in &resolved.servers {
             let server = &inputs.registry[name];
-            if server.enabled_for_harness(kind) {
+            // An explicit per-harness opt-out still applies; the global on/off switch does not.
+            if server.harnesses.get(&kind).copied().unwrap_or(true) {
                 let key = normalize_mcp_server_name(name);
                 desired.insert(key.clone(), render(kind, &key, server, inputs.exe)?);
             }
@@ -1075,6 +1077,22 @@ mod tests {
             vec!["wikis not registered in wikis.toml: ghost".to_string()]
         );
         assert!(!report.is_drift());
+    }
+
+    #[test]
+    fn a_globally_disabled_server_is_still_written_for_a_project_that_asks_for_it() {
+        let (mut reg, prof) = (registry(), profiles());
+        reg.get_mut("docs").unwrap().enabled = false;
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectConfig::parse("[mcps]\ninclude=['docs']\n").unwrap();
+        let claude_json = dir.path().join("claude.json");
+        let mut inp = inputs(&reg, &prof);
+        inp.claude_json = &claude_json;
+
+        sync(dir.path(), &project, &inp, false).unwrap();
+
+        let written = std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap();
+        assert!(written.contains("https://docs.example/mcp"));
     }
 
     #[test]

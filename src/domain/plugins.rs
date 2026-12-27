@@ -442,7 +442,9 @@ pub fn toggle_harness_plugin(
         }
         HarnessKind::Grok => {
             let grok_path = paths.effective_grok_path(config);
-            set_grok_plugin_enabled(&grok_path, &plugin.id, new_enabled)?;
+            let installed_dir = paths.effective_grok_installed_plugins_dir(config);
+            let name = grok_plugin_name(&installed_dir, &plugin.id, plugin.install_path.as_deref());
+            set_grok_plugin_enabled(&grok_path, &plugin.id, &name, new_enabled)?;
         }
         HarnessKind::OpenCode => {
             let opencode_path = paths.effective_opencode_path(config);
@@ -637,11 +639,15 @@ pub fn remove_harness_plugin(
                     if let Some(plugins_tbl) =
                         root.get_mut("plugins").and_then(TomlValue::as_table_mut)
                     {
-                        for key in ["disabled", "paths"] {
+                        let installed_dir = paths.effective_grok_installed_plugins_dir(config);
+                        let name = grok_plugin_name(&installed_dir, id, install_path);
+                        for key in ["disabled", "enabled", "paths"] {
                             if let Some(arr) =
                                 plugins_tbl.get_mut(key).and_then(TomlValue::as_array_mut)
                             {
-                                arr.retain(|v| v.as_str() != Some(id));
+                                arr.retain(|v| {
+                                    !v.as_str().is_some_and(|e| grok_entry_matches(e, id, &name))
+                                });
                             }
                         }
                     }
@@ -1094,37 +1100,65 @@ pub fn set_copilot_plugin_enabled(cfg_path: &Path, id: &str, enabled: bool) -> R
 // 4. Grok CLI (`~/.grok/config.toml` + `~/.grok/installed-plugins/`)
 // ============================================================================
 
+/// The name Grok matches `enabled`/`disabled` entries against: the manifest name, else the single
+/// plugin its install registry records, else the sanitized directory name. maga's `id` is the
+/// directory, which Grok does not recognize when the two differ.
+/// ponytail: a repository bundling several plugins is still one entry here.
+fn grok_plugin_name(installed_dir: &Path, id: &str, dir: Option<&Path>) -> String {
+    dir.and_then(extract_manifest_name).unwrap_or_else(|| {
+        let registry = fs::read_to_string(installed_dir.join("registry.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<JsonValue>(&t).ok());
+        if let Some(plugins) = registry
+            .as_ref()
+            .and_then(|r| r["repos"][id]["plugins"].as_object())
+            && plugins.len() == 1
+            && let Some(name) = plugins.keys().next()
+        {
+            return name.clone();
+        }
+        plugin_path_basename(id)
+            .to_ascii_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+            .trim_matches('-')
+            .to_string()
+    })
+}
+
+/// Grok list entries are a plugin name or a full `<scope>/<hash>/<name>` ID.
+fn grok_entry_matches(entry: &str, id: &str, name: &str) -> bool {
+    entry == id
+        || entry == name
+        || entry
+            .strip_prefix("user/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, n)| n == name)
+}
+
 pub fn discover_grok_plugins(paths: &StoragePaths, config: &MagaConfig) -> Vec<HarnessPlugin> {
     let grok_path = paths.effective_grok_path(config);
     let installed_dir = paths.effective_grok_installed_plugins_dir(config);
 
-    let mut disabled_set = BTreeSet::new();
-    let mut path_ids = Vec::new();
+    let root = fs::read_to_string(&grok_path)
+        .ok()
+        .and_then(|t| toml::from_str::<TomlTable>(&t).ok())
+        .unwrap_or_default();
+    let list = |key: &str| -> Vec<String> {
+        root.get("plugins")
+            .and_then(|p| p.get(key))
+            .and_then(TomlValue::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(TomlValue::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (enabled_list, disabled_list) = (list("enabled"), list("disabled"));
+    let path_ids: BTreeSet<String> = list("paths").into_iter().collect();
 
-    if grok_path.is_file()
-        && let Ok(text) = fs::read_to_string(&grok_path)
-        && let Ok(root) = toml::from_str::<TomlTable>(&text)
-        && let Some(plugins_tbl) = root.get("plugins").and_then(TomlValue::as_table)
-    {
-        if let Some(disabled_arr) = plugins_tbl.get("disabled").and_then(TomlValue::as_array) {
-            for v in disabled_arr {
-                if let Some(s) = v.as_str() {
-                    disabled_set.insert(s.to_string());
-                }
-            }
-        }
-        if let Some(paths_arr) = plugins_tbl.get("paths").and_then(TomlValue::as_array) {
-            for v in paths_arr {
-                if let Some(s) = v.as_str() {
-                    path_ids.push(s.to_string());
-                }
-            }
-        }
-    }
-
-    let mut all_ids: BTreeSet<String> = disabled_set.iter().cloned().collect();
-    all_ids.extend(path_ids.iter().cloned());
-
+    let mut all_ids = path_ids.clone();
     if installed_dir.is_dir()
         && let Ok(entries) = fs::read_dir(&installed_dir)
     {
@@ -1139,15 +1173,30 @@ pub fn discover_grok_plugins(paths: &StoragePaths, config: &MagaConfig) -> Vec<H
         }
     }
 
+    let locate = |id: &str| {
+        let candidate = installed_dir.join(id);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+        let expanded = crate::domain::storage::expand_tilde(id);
+        expanded.is_dir().then_some(expanded)
+    };
+    // A disabled entry naming nothing on disk is still listed, so it can be turned back on.
+    let orphans: Vec<String> = disabled_list
+        .iter()
+        .filter(|e| {
+            !all_ids.iter().any(|id| {
+                let name = grok_plugin_name(&installed_dir, id, locate(id).as_deref());
+                grok_entry_matches(e, id, &name)
+            })
+        })
+        .cloned()
+        .collect();
+    all_ids.extend(orphans);
+
     let mut out = Vec::new();
     for id in all_ids {
-        let candidate_dir = installed_dir.join(&id);
-        let install_path = if candidate_dir.is_dir() {
-            Some(candidate_dir)
-        } else {
-            let expanded = crate::domain::storage::expand_tilde(&id);
-            expanded.is_dir().then_some(expanded)
-        };
+        let install_path = locate(&id);
         let description = install_path
             .as_deref()
             .and_then(extract_manifest_description);
@@ -1160,7 +1209,10 @@ pub fn discover_grok_plugins(paths: &StoragePaths, config: &MagaConfig) -> Vec<H
             .and_then(extract_manifest_name)
             .or_else(|| extract_grok_registry_display_name(&installed_dir, &id))
             .unwrap_or_else(|| plugin_path_basename(&id));
-        let enabled = !disabled_set.contains(&id);
+        // Off unless listed in `enabled` (`paths` plugins start on); `disabled` wins.
+        let name = grok_plugin_name(&installed_dir, &id, install_path.as_deref());
+        let listed = |l: &[String]| l.iter().any(|e| grok_entry_matches(e, &id, &name));
+        let enabled = !listed(&disabled_list) && (path_ids.contains(&id) || listed(&enabled_list));
 
         out.push(HarnessPlugin {
             harness: HarnessKind::Grok,
@@ -1180,7 +1232,12 @@ pub fn discover_grok_plugins(paths: &StoragePaths, config: &MagaConfig) -> Vec<H
     out
 }
 
-pub fn set_grok_plugin_enabled(grok_path: &Path, id: &str, enabled: bool) -> Result<(), String> {
+pub fn set_grok_plugin_enabled(
+    grok_path: &Path,
+    id: &str,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
     let mut root: TomlTable = if grok_path.is_file() {
         let text = fs::read_to_string(grok_path)
             .map_err(|e| format!("Failed to read {}: {e}", grok_path.display()))?;
@@ -1200,18 +1257,29 @@ pub fn set_grok_plugin_enabled(grok_path: &Path, id: &str, enabled: bool) -> Res
         *plugins_val = TomlValue::Table(TomlTable::new());
     }
     let plugins_tbl = plugins_val.as_table_mut().unwrap();
-    let disabled_val = plugins_tbl
-        .entry("disabled".to_string())
-        .or_insert_with(|| TomlValue::Array(Vec::new()));
-    if !disabled_val.is_array() {
-        *disabled_val = TomlValue::Array(Vec::new());
+    let (add_to, remove_from) = if enabled {
+        ("enabled", "disabled")
+    } else {
+        ("disabled", "enabled")
+    };
+    if let Some(arr) = plugins_tbl
+        .get_mut(remove_from)
+        .and_then(TomlValue::as_array_mut)
+    {
+        arr.retain(|v| !v.as_str().is_some_and(|e| grok_entry_matches(e, id, name)));
     }
-    let disabled_arr = disabled_val.as_array_mut().unwrap();
-
-    if enabled {
-        disabled_arr.retain(|v| v.as_str() != Some(id));
-    } else if !disabled_arr.iter().any(|v| v.as_str() == Some(id)) {
-        disabled_arr.push(TomlValue::String(id.to_string()));
+    let target = plugins_tbl
+        .entry(add_to.to_string())
+        .or_insert_with(|| TomlValue::Array(Vec::new()));
+    if !target.is_array() {
+        *target = TomlValue::Array(Vec::new());
+    }
+    let target = target.as_array_mut().unwrap();
+    if !target
+        .iter()
+        .any(|v| v.as_str().is_some_and(|e| grok_entry_matches(e, id, name)))
+    {
+        target.push(TomlValue::String(name.to_string()));
     }
 
     let serialized = toml::to_string_pretty(&root)
@@ -1648,6 +1716,7 @@ default = "grok-4.5"
 
 [plugins]
 disabled = ["user/noisy-plugin"]
+enabled = ["xai-helper"]
 "#,
         )
         .unwrap();
@@ -1949,6 +2018,7 @@ default = "grok-4.5"
 
 [plugins]
 disabled = []
+enabled = ["ponytail"]
 "#,
         )
         .unwrap();
@@ -1962,14 +2032,14 @@ disabled = []
         assert_eq!(plugin.description.as_deref(), Some("Lazy senior dev mode"));
         assert!(plugin.enabled);
 
-        // Toggle still keys on the opaque install id.
+        // Grok does not know the directory id, so the entry is the plugin name.
         let mut plugin = plugin.clone();
         toggle_harness_plugin(&paths, &config, &mut ledger, &mut plugin).unwrap();
         assert!(!plugin.enabled);
         let grok_raw: TomlTable =
             toml::from_str(&fs::read_to_string(&paths.grok_toml).unwrap()).unwrap();
         let disabled_arr = grok_raw["plugins"]["disabled"].as_array().unwrap();
-        assert!(disabled_arr.contains(&TomlValue::String(opaque_id.to_string())));
+        assert!(disabled_arr.contains(&TomlValue::String("ponytail".to_string())));
         assert_eq!(grok_raw["models"]["default"].as_str(), Some("grok-4.5"));
     }
 
@@ -2022,5 +2092,32 @@ disabled = []
             "my-plugin"
         );
         assert_eq!(plugin_path_basename("user/noisy-plugin"), "noisy-plugin");
+    }
+
+    #[test]
+    fn grok_plugins_are_off_until_listed_in_enabled_by_plugin_name() {
+        let dir = tempdir().expect("create tempdir");
+        let paths = StoragePaths::in_dir(dir.path());
+        let config = MagaConfig::default();
+        let mut ledger = PluginsLedger::default();
+        let plugin_dir = paths
+            .effective_grok_installed_plugins_dir(&config)
+            .join("skills-343a64e7");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("plugin.json"), r#"{"name":"ponytail"}"#).unwrap();
+
+        let mut all = discover_all_harness_plugins(&paths, &config, &mut ledger);
+        let plugin = &mut all.get_mut(&HarnessKind::Grok).unwrap()[0];
+        assert!(!plugin.enabled, "Grok leaves unlisted plugins off");
+
+        toggle_harness_plugin(&paths, &config, &mut ledger, plugin).unwrap();
+        let written = fs::read_to_string(&paths.grok_toml).unwrap();
+        let toml: TomlTable = toml::from_str(&written).unwrap();
+        assert_eq!(toml["plugins"]["enabled"][0].as_str(), Some("ponytail"));
+
+        toggle_harness_plugin(&paths, &config, &mut ledger, plugin).unwrap();
+        let all = discover_all_harness_plugins(&paths, &config, &mut ledger);
+        assert_eq!(all[&HarnessKind::Grok].len(), 1, "no phantom entry");
+        assert!(!all[&HarnessKind::Grok][0].enabled);
     }
 }

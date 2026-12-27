@@ -594,8 +594,9 @@ pub fn remove_harness_plugin(
                 let text = fs::read_to_string(&cfg_path)
                     .map_err(|e| format!("Failed to read {}: {e}", cfg_path.display()))?;
                 if !text.trim().is_empty() {
-                    let mut root: JsonMap<String, JsonValue> = serde_json::from_str(&text)
-                        .map_err(|e| format!("Invalid Copilot config.json: {e}"))?;
+                    let mut root: JsonMap<String, JsonValue> =
+                        serde_json::from_str(&without_comment_lines(&text))
+                            .map_err(|e| format!("Invalid Copilot config.json: {e}"))?;
                     if let Some(arr) = root
                         .get_mut("installedPlugins")
                         .and_then(JsonValue::as_array_mut)
@@ -960,6 +961,15 @@ pub fn set_claude_plugin_enabled(
 // 3. GitHub Copilot CLI (`~/.copilot/config.json` + `~/.copilot/installed-plugins/`)
 // ============================================================================
 
+/// Copilot's `config.json` opens with `//` comment lines, which are not JSON. A JSON string
+/// cannot span lines, so dropping whole comment lines is safe.
+fn without_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn discover_copilot_plugins(paths: &StoragePaths, config: &MagaConfig) -> Vec<HarnessPlugin> {
     let cfg_path = paths.effective_copilot_plugin_config_path(config);
     let installed_dir = paths.effective_copilot_installed_plugins_dir(config);
@@ -969,7 +979,7 @@ pub fn discover_copilot_plugins(paths: &StoragePaths, config: &MagaConfig) -> Ve
 
     if cfg_path.is_file()
         && let Ok(text) = fs::read_to_string(&cfg_path)
-        && let Ok(root) = serde_json::from_str::<JsonValue>(&text)
+        && let Ok(root) = serde_json::from_str::<JsonValue>(&without_comment_lines(&text))
         && let Some(arr) = root.get("installedPlugins").and_then(JsonValue::as_array)
     {
         for item in arr {
@@ -1062,7 +1072,8 @@ pub fn set_copilot_plugin_enabled(cfg_path: &Path, id: &str, enabled: bool) -> R
         if text.trim().is_empty() {
             JsonMap::new()
         } else {
-            serde_json::from_str(&text).map_err(|e| format!("Invalid Copilot config.json: {e}"))?
+            serde_json::from_str(&without_comment_lines(&text))
+                .map_err(|e| format!("Invalid Copilot config.json: {e}"))?
         }
     } else {
         JsonMap::new()
@@ -2119,5 +2130,29 @@ enabled = ["ponytail"]
         let all = discover_all_harness_plugins(&paths, &config, &mut ledger);
         assert_eq!(all[&HarnessKind::Grok].len(), 1, "no phantom entry");
         assert!(!all[&HarnessKind::Grok][0].enabled);
+    }
+
+    #[test]
+    fn copilot_plugins_are_read_from_a_config_that_starts_with_comments() {
+        let dir = tempdir().expect("create tempdir");
+        let paths = StoragePaths::in_dir(dir.path());
+        let config = MagaConfig::default();
+        let cfg_path = paths.effective_copilot_plugin_config_path(&config);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            "// This file is managed automatically.\n\
+             {\"installedPlugins\":[{\"name\":\"tidy\",\"marketplace\":\"hub\",\"enabled\":true}]}",
+        )
+        .unwrap();
+
+        let found = discover_copilot_plugins(&paths, &config);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.id == "tidy" && p.source.as_deref() == Some("hub"))
+        );
+        set_copilot_plugin_enabled(&cfg_path, "tidy", false).unwrap();
+        assert!(!discover_copilot_plugins(&paths, &config)[0].enabled);
     }
 }

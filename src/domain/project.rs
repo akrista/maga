@@ -27,6 +27,7 @@
 use crate::domain::model::{
     HarnessKind, McpServerConfig, ProfilesConfig, normalize_mcp_server_name, pattern_matches,
 };
+use crate::domain::plugins::HarnessPlugin;
 use crate::domain::secrets::{exec_stub, is_exec_stub_value, uses_exec};
 use crate::domain::skills::{self, SkillScope};
 use crate::domain::skills_bucket::{self, Bucket, BucketEntry, Report, parse_harness};
@@ -44,7 +45,10 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
-    pub mcps: ProjectMcps,
+    pub mcps: Selection,
+    /// Installed plugins to turn on or off here (Claude Code and Copilot CLI only).
+    #[serde(default)]
+    pub plugins: Selection,
     /// `harness key -> false` opts that harness out of this project (MCP files and skills).
     #[serde(default)]
     pub harnesses: BTreeMap<String, bool>,
@@ -58,7 +62,7 @@ pub struct ProjectConfig {
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct ProjectMcps {
+pub struct Selection {
     #[serde(default)]
     pub include: Vec<String>,
     #[serde(default)]
@@ -122,6 +126,8 @@ pub struct Inputs<'a> {
     pub exe: &'a str,
     /// Claude Code's global `~/.claude.json`, where it keeps per-project MCP state.
     pub claude_json: &'a Path,
+    /// Installed plugins per harness, as discovered.
+    pub plugins: &'a BTreeMap<HarnessKind, Vec<HarnessPlugin>>,
     /// Names registered in `wikis.toml`.
     pub wikis: &'a BTreeSet<String>,
 }
@@ -817,6 +823,199 @@ fn plan_copilot(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Project plugins
+// ---------------------------------------------------------------------------------------------
+//
+// Claude Code and Copilot CLI both merge `enabledPlugins` (`"name@marketplace": bool`) from a
+// per-repository local settings file over the user's own. Maga records what it wrote in
+// `PLUGIN_STATE`, so it only ever changes or removes its own entries.
+
+const PLUGIN_STATE: &str = ".maga/plugins-state.local.json";
+const ENABLED_PLUGINS: &str = "enabledPlugins";
+
+#[derive(Debug)]
+struct PluginPlan {
+    kind: HarnessKind,
+    rel: &'static str,
+    path: PathBuf,
+    state_path: PathBuf,
+    set: Vec<(String, bool)>,
+    remove: Vec<String>,
+    /// Entries maga owns after this sync, and whether that differs from the recorded ones.
+    owned: Map<String, Value>,
+    owned_dirty: bool,
+    notes: Vec<String>,
+}
+
+impl PluginPlan {
+    fn dirty(&self) -> bool {
+        !(self.set.is_empty() && self.remove.is_empty()) || self.owned_dirty
+    }
+
+    fn line(&self) -> Option<String> {
+        let names = |on: bool| -> Vec<&str> {
+            self.set
+                .iter()
+                .filter(|(_, v)| *v == on)
+                .map(|(id, _)| id.as_str())
+                .collect()
+        };
+        let parts: Vec<String> = [
+            ("not enabled", names(true)),
+            ("not disabled", names(false)),
+            ("stale", self.remove.iter().map(String::as_str).collect()),
+        ]
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(label, ids)| format!("{label} {}", ids.join(", ")))
+        .collect();
+        (!parts.is_empty())
+            .then(|| format!("{} ({}): {}", self.kind.key(), self.rel, parts.join("; ")))
+    }
+
+    /// Reads both files again: the MCP plans write the same settings files first.
+    fn apply(&self) -> Result<(), String> {
+        if !(self.set.is_empty() && self.remove.is_empty()) {
+            let mut doc = read_root(&self.path, false)?;
+            let map = servers_mut(&mut doc, &[ENABLED_PLUGINS])?;
+            for (id, on) in &self.set {
+                map.insert(id.clone(), Value::Bool(*on));
+            }
+            for id in &self.remove {
+                map.remove(id);
+            }
+            write_root(&self.path, false, &doc)?;
+        }
+        if self.owned_dirty {
+            let mut state = read_root(&self.state_path, false)?;
+            state.insert(self.kind.key().into(), Value::Object(self.owned.clone()));
+            write_root(&self.state_path, false, &state)?;
+        }
+        Ok(())
+    }
+}
+
+/// The `enabledPlugins` key of an installed plugin, if it has one.
+fn plugin_key(plugin: &HarnessPlugin) -> Option<String> {
+    match plugin.harness {
+        // Discovery also lists ids that only appear in settings; synced plugins have no record.
+        HarnessKind::Claude => (plugin.install_path.is_some() || plugin.id.ends_with("@synced"))
+            .then(|| plugin.id.clone()),
+        // Copilot records the bare name; direct installs have no marketplace to key on.
+        HarnessKind::Copilot => plugin
+            .source
+            .as_deref()
+            .filter(|m| !m.is_empty() && *m != "local")
+            .map(|m| format!("{}@{m}", plugin.id)),
+        _ => None,
+    }
+}
+
+fn plan_plugins(
+    root: &Path,
+    project: &ProjectConfig,
+    resolved: &Resolved,
+    inputs: &Inputs,
+) -> Result<Vec<PluginPlan>, String> {
+    let state_path = root.join(PLUGIN_STATE);
+    let state = read_root(&state_path, false)?;
+    let mut plans = Vec::new();
+    for &kind in &resolved.harnesses {
+        let rel = match kind {
+            HarnessKind::Claude => CLAUDE_LOCAL_SETTINGS,
+            HarnessKind::Copilot => COPILOT_LOCAL_SETTINGS,
+            _ => continue,
+        };
+        let installed: Vec<String> = inputs
+            .plugins
+            .get(&kind)
+            .into_iter()
+            .flatten()
+            .filter_map(plugin_key)
+            .collect();
+        let mut notes = Vec::new();
+        let mut want = BTreeMap::new();
+        let mut unmatched = Vec::new();
+        // `exclude` comes last, so it wins.
+        let selection = &project.plugins;
+        for (patterns, on) in [(&selection.include, true), (&selection.exclude, false)] {
+            for pattern in patterns {
+                let hits: Vec<&String> = installed
+                    .iter()
+                    .filter(|key| {
+                        pattern_matches(pattern, key)
+                            || key
+                                .split_once('@')
+                                .is_some_and(|(name, _)| pattern_matches(pattern, name))
+                    })
+                    .collect();
+                if hits.is_empty() {
+                    unmatched.push(pattern.as_str());
+                }
+                want.extend(hits.into_iter().map(|key| (key.clone(), on)));
+            }
+        }
+        if !unmatched.is_empty() {
+            notes.push(format!(
+                "{}: no installed plugin matches {}; nothing written for it",
+                kind.key(),
+                unmatched.join(", ")
+            ));
+        }
+
+        let path = root.join(rel);
+        let file = read_root(&path, false)?;
+        let current = file.get(ENABLED_PLUGINS).and_then(Value::as_object);
+        let before = state
+            .get(kind.key())
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut owned = Map::new();
+        let mut set = Vec::new();
+        for (id, on) in &want {
+            let value = Value::Bool(*on);
+            let existing = current.and_then(|c| c.get(id));
+            let ours = existing.is_some() && existing == before.get(id);
+            match existing {
+                Some(v) if *v == value => {
+                    if ours {
+                        owned.insert(id.clone(), value);
+                    }
+                }
+                Some(_) if !ours => notes.push(format!(
+                    "{}: {id} is already set in {rel}; maga does not override that",
+                    kind.key()
+                )),
+                _ => {
+                    set.push((id.clone(), *on));
+                    owned.insert(id.clone(), value);
+                }
+            }
+        }
+        let remove = before
+            .iter()
+            .filter(|(id, was)| {
+                !want.contains_key(*id) && current.and_then(|c| c.get(*id)) == Some(*was)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        plans.push(PluginPlan {
+            kind,
+            rel,
+            path,
+            state_path: state_path.clone(),
+            set,
+            remove,
+            owned_dirty: owned != before,
+            owned,
+            notes,
+        });
+    }
+    Ok(plans)
+}
+
+// ---------------------------------------------------------------------------------------------
 // .gitignore
 // ---------------------------------------------------------------------------------------------
 
@@ -869,6 +1068,8 @@ pub struct ProjectReport {
     pub skills: Report,
     /// One line per harness file that differs from the project's MCP selection.
     pub mcp: Vec<String>,
+    /// One line per settings file whose `enabledPlugins` differs from `[plugins]`.
+    pub plugins: Vec<String>,
     /// Generated MCP files that exist but are not git-ignored.
     pub not_ignored: Vec<String>,
     /// Not drift: things the user should know (e.g. a generated file is tracked by git).
@@ -877,12 +1078,16 @@ pub struct ProjectReport {
 
 impl ProjectReport {
     pub fn is_drift(&self) -> bool {
-        self.skills.is_drift() || !self.mcp.is_empty() || !self.not_ignored.is_empty()
+        self.skills.is_drift()
+            || !self.mcp.is_empty()
+            || !self.plugins.is_empty()
+            || !self.not_ignored.is_empty()
     }
 
     pub fn lines(&self) -> Vec<String> {
         let mut out = self.skills.lines();
         out.extend(self.mcp.iter().map(|l| format!("  mcp {l}")));
+        out.extend(self.plugins.iter().map(|l| format!("  plugins {l}")));
         if !self.not_ignored.is_empty() {
             out.push(format!(
                 "  not in .gitignore: {}",
@@ -898,6 +1103,7 @@ fn files_after(
     plans: &[FilePlan],
     claude: Option<&ClaudePlan>,
     copilot: Option<&CopilotPlan>,
+    plugins: &[PluginPlan],
 ) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = plans
         .iter()
@@ -910,6 +1116,19 @@ fn files_after(
     if copilot.is_some_and(|c| c.path.exists() || c.dirty()) {
         out.push(COPILOT_LOCAL_SETTINGS);
     }
+    for p in plugins {
+        let mut push = |rel| {
+            if !out.contains(&rel) {
+                out.push(rel);
+            }
+        };
+        if !(p.set.is_empty() && p.remove.is_empty() && p.owned.is_empty()) {
+            push(p.rel);
+        }
+        if p.owned_dirty || p.state_path.exists() {
+            push(PLUGIN_STATE);
+        }
+    }
     out
 }
 
@@ -918,6 +1137,7 @@ fn mcp_report(
     plans: &[FilePlan],
     claude: Option<&ClaudePlan>,
     copilot: Option<&CopilotPlan>,
+    plugins: &[PluginPlan],
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut mcp: Vec<String> = plans
         .iter()
@@ -934,7 +1154,7 @@ fn mcp_report(
             c.rejected.join(", ")
         ));
     }
-    for rel in files_after(plans, claude, copilot) {
+    for rel in files_after(plans, claude, copilot, plugins) {
         // A file that will be created counts as not ignored until sync adds it.
         match needs_ignore(root, rel) {
             Some(true) => not_ignored.push(rel.to_string()),
@@ -970,7 +1190,24 @@ pub fn check(
     let plans = plan_files(root, &resolved, inputs)?;
     let claude = plan_claude(root, &resolved, &plans, inputs)?;
     let copilot = plan_copilot(root, &resolved, inputs)?;
-    let (mcp, not_ignored, mut notes) = mcp_report(root, &plans, claude.as_ref(), copilot.as_ref());
+    let plugins = plan_plugins(root, project, &resolved, inputs)?;
+    let (mcp, not_ignored, mut notes) =
+        mcp_report(root, &plans, claude.as_ref(), copilot.as_ref(), &plugins);
+    notes.extend(plugins.iter().flat_map(|p| p.notes.clone()));
+    if project.plugins != Selection::default() {
+        let unsupported: Vec<&str> = resolved
+            .harnesses
+            .iter()
+            .filter(|h| !matches!(h, HarnessKind::Claude | HarnessKind::Copilot))
+            .map(|h| h.key())
+            .collect();
+        if !unsupported.is_empty() {
+            notes.push(format!(
+                "[plugins] is not applied to {}: maga supports it for claude and copilot only",
+                unsupported.join(", ")
+            ));
+        }
+    }
     let unknown: Vec<&str> = project
         .wikis
         .iter()
@@ -986,6 +1223,7 @@ pub fn check(
     Ok(ProjectReport {
         skills: skills_report(root, &resolved)?,
         mcp,
+        plugins: plugins.iter().filter_map(PluginPlan::line).collect(),
         not_ignored,
         notes,
     })
@@ -1009,6 +1247,7 @@ pub fn sync(
     let plans = plan_files(root, &resolved, inputs)?;
     let claude = plan_claude(root, &resolved, &plans, inputs)?;
     let copilot = plan_copilot(root, &resolved, inputs)?;
+    let plugins = plan_plugins(root, project, &resolved, inputs)?;
     let mut applied = Vec::new();
     for plan in plans.iter().filter(|p| p.dirty()) {
         plan.apply()?;
@@ -1022,7 +1261,11 @@ pub fn sync(
         c.apply()?;
         applied.push(format!("wrote {}", c.line()));
     }
-    let to_ignore: Vec<&str> = files_after(&plans, claude.as_ref(), copilot.as_ref())
+    for p in plugins.iter().filter(|p| p.dirty()) {
+        p.apply()?;
+        applied.extend(p.line().map(|l| format!("wrote plugins {l}")));
+    }
+    let to_ignore: Vec<&str> = files_after(&plans, claude.as_ref(), copilot.as_ref(), &plugins)
         .into_iter()
         .filter(|rel| needs_ignore(root, rel) == Some(true))
         .collect();
@@ -1239,6 +1482,7 @@ mod tests {
             enabled: &HarnessKind::ALL,
             exe: "/bin/maga",
             claude_json: Path::new("/nonexistent/.claude.json"),
+            plugins: installed(),
             wikis: wikis(),
         }
     }
@@ -1511,5 +1755,143 @@ mod tests {
             ["mcp", "servers"]
         );
         assert_eq!(servers_path(HarnessKind::OpenCode, &Map::new()), ["mcp"]);
+    }
+
+    /// One marketplace plugin installed for Claude Code and Copilot, under different ids.
+    fn installed() -> &'static BTreeMap<HarnessKind, Vec<HarnessPlugin>> {
+        static PLUGINS: std::sync::OnceLock<BTreeMap<HarnessKind, Vec<HarnessPlugin>>> =
+            std::sync::OnceLock::new();
+        let plugin = |harness, id: &str, source: &str| HarnessPlugin {
+            harness,
+            id: id.into(),
+            display_name: id.into(),
+            description: None,
+            enabled: true,
+            kind: Default::default(),
+            source: Some(source.into()),
+            version: None,
+            install_path: Some("installed".into()),
+            config_path: PathBuf::new(),
+            bundled: Default::default(),
+        };
+        PLUGINS.get_or_init(|| {
+            BTreeMap::from([
+                (
+                    HarnessKind::Claude,
+                    vec![
+                        plugin(HarnessKind::Claude, "tidy@acme", "acme"),
+                        plugin(HarnessKind::Claude, "noisy@acme", "acme"),
+                    ],
+                ),
+                (
+                    HarnessKind::Copilot,
+                    vec![plugin(HarnessKind::Copilot, "tidy", "hub")],
+                ),
+            ])
+        })
+    }
+
+    fn settings(root: &Path, rel: &str) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap()
+    }
+
+    fn plugin_project(toml: &str) -> ProjectConfig {
+        ProjectConfig::parse(toml).unwrap()
+    }
+
+    #[test]
+    fn plugins_are_written_per_harness_with_its_own_id_and_undone_when_dropped() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let claude_json = dir.path().join("claude.json");
+        let mut inp = inputs(&reg, &prof);
+        inp.claude_json = &claude_json;
+        let project = plugin_project(
+            "[mcps]\ninclude=['docs']\n[plugins]\ninclude=['tidy']\nexclude=['noisy@*']\n",
+        );
+
+        sync(dir.path(), &project, &inp, false).unwrap();
+
+        let claude = settings(dir.path(), CLAUDE_LOCAL_SETTINGS);
+        assert_eq!(
+            claude["enabledPlugins"],
+            serde_json::json!({"tidy@acme": true, "noisy@acme": false})
+        );
+        assert_eq!(claude["enabledMcpjsonServers"][0], "docs", "same file");
+        assert_eq!(
+            settings(dir.path(), COPILOT_LOCAL_SETTINGS)["enabledPlugins"],
+            serde_json::json!({"tidy@hub": true})
+        );
+        assert!(!check(dir.path(), &project, &inp).unwrap().is_drift());
+
+        sync(dir.path(), &ProjectConfig::default(), &inp, false).unwrap();
+        for rel in [CLAUDE_LOCAL_SETTINGS, COPILOT_LOCAL_SETTINGS] {
+            assert_eq!(
+                settings(dir.path(), rel)["enabledPlugins"],
+                serde_json::json!({}),
+                "{rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_users_own_plugin_entry_is_reported_and_never_overwritten_or_removed() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let claude_json = dir.path().join("claude.json");
+        let mut inp = inputs(&reg, &prof);
+        inp.claude_json = &claude_json;
+        std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        let mine = serde_json::json!({"tidy@acme": false, "noisy@acme": false});
+        std::fs::write(
+            dir.path().join(CLAUDE_LOCAL_SETTINGS),
+            serde_json::json!({ "enabledPlugins": mine }).to_string(),
+        )
+        .unwrap();
+        let project = plugin_project("[plugins]\ninclude=['tidy@acme']\nexclude=['noisy']\n");
+
+        let report = sync(dir.path(), &project, &inp, false).unwrap().report;
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("tidy@acme is already set")),
+            "{:?}",
+            report.notes
+        );
+        // Matching the user's value does not make it maga's to remove.
+        sync(dir.path(), &ProjectConfig::default(), &inp, false).unwrap();
+        assert_eq!(
+            settings(dir.path(), CLAUDE_LOCAL_SETTINGS)["enabledPlugins"],
+            mine
+        );
+    }
+
+    #[test]
+    fn an_include_nothing_matches_is_reported_and_not_written() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let project = plugin_project("[plugins]\ninclude=['ghost']\n");
+
+        let report = check(dir.path(), &project, &inputs(&reg, &prof)).unwrap();
+
+        for harness in ["claude", "copilot"] {
+            let want = format!("{harness}: no installed plugin matches ghost");
+            assert!(report.notes.iter().any(|n| n.starts_with(&want)), "{want}");
+        }
+        assert!(report.plugins.is_empty() && !report.is_drift());
+    }
+
+    #[test]
+    fn harnesses_without_project_plugin_settings_are_named() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let project = plugin_project("[plugins]\nexclude=['noisy']\n");
+
+        let report = check(dir.path(), &project, &inputs(&reg, &prof)).unwrap();
+
+        assert!(report.notes.iter().any(|n| {
+            n.starts_with("[plugins] is not applied to antigravity, grok, opencode:")
+        }));
     }
 }

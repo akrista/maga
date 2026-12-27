@@ -741,6 +741,11 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
         enabled: &enabled,
         exe: &exe,
         claude_json: &claude_json,
+        plugins: &domain::plugins::discover_all_harness_plugins(
+            paths,
+            &loaded.config,
+            &mut Default::default(),
+        ),
         wikis: &wikis,
     };
     if let ProjectAction::Init { profile, force } = &action {

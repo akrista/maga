@@ -74,7 +74,7 @@
 | **Antigravity** | `antigravity` | `~/.gemini/config/mcp_config.json` (`"mcpServers"`) | `~/.gemini/config/config.json` (`"plugins"`), `~/.gemini/config/plugins/*` | Legacy `"serverUrl"` normalization, `"disabled": true` state, `"userSettings"` |
 | **Claude Code** | `claude` | `~/.claude.json` (`"mcpServers"`, `"projects"`) | `~/.claude/settings.json` (`"enabledPlugins"`), `~/.claude/plugins/installed_plugins.json` | Root & per-env `"enabledMcpServers"` / `"disabledMcpServers"`, `"plugin:*"` entries, `"hooks"`, `"permissions"`, OAuth & project state |
 | **GitHub Copilot** | `copilot` | `~/.copilot/mcp-config.json` (`"mcpServers"`) | `~/.copilot/config.json` (`"installedPlugins"`), `~/.copilot/installed-plugins/*` | `"local"` / `"sse"` transport normalization, per-server `"tools"` (defaults to `["*"]`) & `"timeout"`, `"trustedFolders"`, `"loggedInUsers"` |
-| **Grok CLI** | `grok` | `~/.grok/config.toml` (`[mcp_servers.<name>]`) | `~/.grok/config.toml` (`[plugins].paths` / `disabled`), `~/.grok/installed-plugins/*` | Non-MCP tables (`[cli]`, `[marketplace]`, `[models]`, `[ui]`), `startup_timeout_sec`, `tool_timeout_sec`, `tool_timeouts` |
+| **Grok CLI** | `grok` | `~/.grok/config.toml` (`[mcp_servers.<name>]`) | `~/.grok/config.toml` (`[plugins].paths` / `enabled` / `disabled`), `~/.grok/installed-plugins/*` | Non-MCP tables (`[cli]`, `[marketplace]`, `[models]`, `[ui]`), `startup_timeout_sec`, `tool_timeout_sec`, `tool_timeouts` |
 | **OpenCode** | `opencode` | `~/.config/opencode/opencode.json` (`"mcp"`) | `~/.config/opencode/opencode.json` (`"plugin"` / `"plugins"`), `~/.config/opencode/plugins/*`, `plugins.toml` | `"local"` (`[command, ...args]`, `"environment"`) & `"remote"` (`"url"`, `"headers"`), `"$schema"`, `"instructions"`, `"permission"`, `"provider"`, `"oauth"`, `"cwd"` |
 
 ---
@@ -151,6 +151,10 @@ wikis = ["rockery"]             # optional hint for agents: wikis worth searchin
 include = ["context7", "db-*"]  # names or globs from the global registry (mcp.toml)
 exclude = ["spotify"]
 
+[plugins]                       # installed plugins, Claude Code and Copilot CLI only
+include = ["ponytail"]          # name, name@marketplace or glob
+exclude = ["notion@*"]
+
 [harnesses]
 grok = false                    # opt a harness out of this project (MCP files and skills)
 
@@ -202,6 +206,20 @@ maga project sync [--update]         # write MCP files, git-ignore them, install
   - A global `maga sync` leaves the `projects` entry of any folder containing `.maga/project.toml` alone, so it cannot undo this.
   - Drift shows as `claude (...): not approved / stale approval / not disabled / still disabled`. Docs: [MCP](https://code.claude.com/docs/en/mcp), [settings](https://code.claude.com/docs/en/settings).
 - MCP: `check_project` (read), `sync_project` and `init_project` (need `MAGA_MCP_MUTATIONS=1`).
+
+#### Project plugins (`[plugins]`)
+
+`include` and `exclude` turn **already installed** plugins on or off for this repository; `exclude` wins. `maga project sync` writes `enabledPlugins` (`"name@marketplace": true|false`) into the git-ignored local settings, which override your own user settings here:
+
+| Harness | File | Notes |
+| :--- | :--- | :--- |
+| **Claude Code** | `.claude/settings.local.json` | [docs](https://code.claude.com/docs/en/plugins/loading) |
+| **GitHub Copilot CLI** | `.github/copilot/settings.local.json` | [docs](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference), [example](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/plugins-finding-installing). Copilot also reads `enabledPlugins` from `.claude/settings.local.json` |
+| **Grok, OpenCode, Antigravity** | not applied | `check` and `sync` say so |
+
+- Each harness matches against what it has installed, so one name can resolve to a different ID, or to nothing (reported, nothing written). Copilot plugins installed without a marketplace have no ID to write.
+- Maga records its entries in `.maga/plugins-state.local.json` (git-ignored) and only changes or removes those. An entry you set yourself is reported and left alone; dropping a name from `project.toml` undoes what maga wrote.
+- **Older maga versions reject a `project.toml` that has `[plugins]`**, so upgrade everyone who shares the repository first.
 
 ### LLM wikis (`maga wiki`)
 

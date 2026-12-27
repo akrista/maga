@@ -669,6 +669,7 @@ fn project_report_json(report: &project::ProjectReport) -> Value {
     json!({
         "in_sync": !report.is_drift(),
         "mcp": report.mcp,
+        "plugins": report.plugins,
         "not_ignored": report.not_ignored,
         "notes": report.notes,
         "skills": report_json(&report.skills),
@@ -699,6 +700,11 @@ fn with_project<R>(
         enabled: &enabled,
         exe: &exe,
         claude_json: &claude_json,
+        plugins: &crate::domain::plugins::discover_all_harness_plugins(
+            paths,
+            &loaded.config,
+            &mut Default::default(),
+        ),
         wikis: &wikis,
     };
     let cwd = working_dir();

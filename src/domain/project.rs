@@ -1,14 +1,14 @@
 //! Project scope: a committed `.maga/project.toml` declares which skills a repository needs
 //! (installed through the `skills` CLI's project scope, which owns `skills-lock.json`) and which
 //! of the globally registered MCP servers it uses (written to each harness's project-level
-//! config). Nothing here reads or writes the user's global harness configs.
+//! config). The only global file touched is `~/.claude.json` (Claude Code's per-project state).
 //!
 //! ```toml
 //! profile = "work"                 # optional: a set from profiles.toml (`mcps`, `skills`)
 //!
 //! [mcps]
 //! include = ["context7", "db-*"]   # names or globs from the global registry (mcp.toml)
-//! exclude = ["spotify"]
+//! exclude = ["spotify"]            # also turned off here where the harness supports it
 //!
 //! [harnesses]
 //! grok = false                     # opt a harness out of this project
@@ -302,6 +302,23 @@ fn render(
     })
 }
 
+/// Whether a global `maga sync` leaves `server` running in this harness.
+fn globally_on(server: &McpServerConfig, kind: HarnessKind) -> bool {
+    server.enabled && server.enabled_for_harness(kind)
+}
+
+/// Turns a rendered entry into a switched-off one. OpenCode's `mcp.servers` schema says
+/// `disabled`; its flat schema and Grok say `enabled`.
+fn switched_off(entry: &Value, servers_path: &[&str]) -> Value {
+    let mut entry = entry.clone();
+    if servers_path.last() == Some(&"servers") {
+        entry["disabled"] = Value::Bool(true);
+    } else {
+        entry["enabled"] = Value::Bool(false);
+    }
+    entry
+}
+
 /// Location of the server map inside a harness file. OpenCode accepts both `mcp.<name>` and the
 /// newer `mcp.servers.<name>`; an existing file keeps the form it already uses.
 fn servers_path(kind: HarnessKind, root: &Map<String, Value>) -> Vec<&'static str> {
@@ -451,10 +468,24 @@ fn plan_files(root: &Path, resolved: &Resolved, inputs: &Inputs) -> Result<Vec<F
             }
         }
         let file_root = read_root(&path, toml_format)?;
+        let map_path = servers_path(kind, &file_root);
+        // Harnesses whose project entry can switch a user-level server off. The entry is complete
+        // because some of them replace the global one wholesale. Claude Code is handled in
+        // `plan_claude`, Copilot in `plan_copilot`; Antigravity documents no way to do it.
+        if matches!(kind, HarnessKind::OpenCode | HarnessKind::Grok) {
+            for name in &resolved.excluded {
+                let server = &inputs.registry[name];
+                if globally_on(server, kind) {
+                    let key = normalize_mcp_server_name(name);
+                    let entry = render(kind, &key, server, inputs.exe)?;
+                    desired.insert(key, switched_off(&entry, &map_path));
+                }
+            }
+        }
         if desired.is_empty() && !path.exists() {
             continue;
         }
-        let existing = servers_ref(&file_root, &servers_path(kind, &file_root))
+        let existing = servers_ref(&file_root, &map_path)
             .cloned()
             .unwrap_or_default();
         let mut plan = FilePlan {
@@ -483,7 +514,10 @@ fn plan_files(root: &Path, resolved: &Resolved, inputs: &Inputs) -> Result<Vec<F
             }
             // Only what maga itself would have written: a stub, or a registry server verbatim.
             let renders_same = inputs.registry.get(name).is_some_and(|s| {
-                render(kind, name, s, inputs.exe).is_ok_and(|r| merge_entry(Some(cur), &r) == *cur)
+                render(kind, name, s, inputs.exe).is_ok_and(|on| {
+                    let off = switched_off(&on, &map_path);
+                    [on, off].iter().any(|r| merge_entry(Some(cur), r) == *cur)
+                })
             });
             if is_exec_stub_value(cur, name) || renders_same {
                 plan.stale.push(name.clone());
@@ -696,10 +730,7 @@ fn plan_claude(
     plan.disable = resolved
         .excluded
         .iter()
-        .filter(|n| {
-            let s = &inputs.registry[*n];
-            s.enabled && s.enabled_for_harness(HarnessKind::Claude)
-        })
+        .filter(|n| globally_on(&inputs.registry[*n], HarnessKind::Claude))
         .filter(|n| !listed(&disabled, n))
         .map(|n| normalize_mcp_server_name(n))
         .collect();
@@ -710,6 +741,79 @@ fn plan_claude(
         .map(|n| normalize_mcp_server_name(n))
         .collect();
     Ok(Some(plan))
+}
+
+// ---------------------------------------------------------------------------------------------
+// GitHub Copilot CLI per-project MCP state
+// ---------------------------------------------------------------------------------------------
+//
+// `disabledMcpServers` in the repository's local settings is a deny list added to the user's one.
+// As with Claude Code, maga only adds `[mcps] exclude` matches and removes selected servers.
+
+const COPILOT_LOCAL_SETTINGS: &str = ".github/copilot/settings.local.json";
+
+#[derive(Debug)]
+struct CopilotPlan {
+    path: PathBuf,
+    root: Map<String, Value>,
+    disable: Vec<String>,
+    enable: Vec<String>,
+}
+
+impl CopilotPlan {
+    fn dirty(&self) -> bool {
+        !(self.disable.is_empty() && self.enable.is_empty())
+    }
+
+    fn line(&self) -> String {
+        let parts: Vec<String> = [
+            ("not disabled", &self.disable),
+            ("still disabled", &self.enable),
+        ]
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(label, names)| format!("{label} {}", names.join(", ")))
+        .collect();
+        format!("copilot ({COPILOT_LOCAL_SETTINGS}): {}", parts.join("; "))
+    }
+
+    fn apply(&self) -> Result<(), String> {
+        let mut doc = self.root.clone();
+        edit_list(&mut doc, "disabledMcpServers", &self.enable, &self.disable);
+        write_root(&self.path, false, &doc)
+    }
+}
+
+fn plan_copilot(
+    root: &Path,
+    resolved: &Resolved,
+    inputs: &Inputs,
+) -> Result<Option<CopilotPlan>, String> {
+    if !resolved.harnesses.contains(&HarnessKind::Copilot) {
+        return Ok(None);
+    }
+    let path = root.join(COPILOT_LOCAL_SETTINGS);
+    let file_root = read_root(&path, false)?;
+    let disabled = str_list(&file_root, "disabledMcpServers");
+    let disable = resolved
+        .excluded
+        .iter()
+        .filter(|n| globally_on(&inputs.registry[*n], HarnessKind::Copilot))
+        .filter(|n| !listed(&disabled, n))
+        .map(|n| normalize_mcp_server_name(n))
+        .collect();
+    let enable = resolved
+        .servers
+        .iter()
+        .filter(|n| listed(&disabled, n))
+        .map(|n| normalize_mcp_server_name(n))
+        .collect();
+    Ok(Some(CopilotPlan {
+        path,
+        root: file_root,
+        disable,
+        enable,
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -790,7 +894,11 @@ impl ProjectReport {
     }
 }
 
-fn files_after(plans: &[FilePlan], claude: Option<&ClaudePlan>) -> Vec<&'static str> {
+fn files_after(
+    plans: &[FilePlan],
+    claude: Option<&ClaudePlan>,
+    copilot: Option<&CopilotPlan>,
+) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = plans
         .iter()
         .filter(|p| p.path.exists() || p.dirty())
@@ -799,6 +907,9 @@ fn files_after(plans: &[FilePlan], claude: Option<&ClaudePlan>) -> Vec<&'static 
     if claude.is_some_and(|c| c.local_path.exists() || c.local_dirty()) {
         out.push(CLAUDE_LOCAL_SETTINGS);
     }
+    if copilot.is_some_and(|c| c.path.exists() || c.dirty()) {
+        out.push(COPILOT_LOCAL_SETTINGS);
+    }
     out
 }
 
@@ -806,6 +917,7 @@ fn mcp_report(
     root: &Path,
     plans: &[FilePlan],
     claude: Option<&ClaudePlan>,
+    copilot: Option<&CopilotPlan>,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut mcp: Vec<String> = plans
         .iter()
@@ -813,6 +925,7 @@ fn mcp_report(
         .map(FilePlan::line)
         .collect();
     mcp.extend(claude.map(ClaudePlan::lines).unwrap_or_default());
+    mcp.extend(copilot.filter(|c| c.dirty()).map(CopilotPlan::line));
     let mut not_ignored = Vec::new();
     let mut notes = Vec::new();
     if let Some(c) = claude.filter(|c| !c.rejected.is_empty()) {
@@ -821,7 +934,7 @@ fn mcp_report(
             c.rejected.join(", ")
         ));
     }
-    for rel in files_after(plans, claude) {
+    for rel in files_after(plans, claude, copilot) {
         // A file that will be created counts as not ignored until sync adds it.
         match needs_ignore(root, rel) {
             Some(true) => not_ignored.push(rel.to_string()),
@@ -856,7 +969,8 @@ pub fn check(
     let resolved = resolve(project, inputs)?;
     let plans = plan_files(root, &resolved, inputs)?;
     let claude = plan_claude(root, &resolved, &plans, inputs)?;
-    let (mcp, not_ignored, mut notes) = mcp_report(root, &plans, claude.as_ref());
+    let copilot = plan_copilot(root, &resolved, inputs)?;
+    let (mcp, not_ignored, mut notes) = mcp_report(root, &plans, claude.as_ref(), copilot.as_ref());
     let unknown: Vec<&str> = project
         .wikis
         .iter()
@@ -894,6 +1008,7 @@ pub fn sync(
     let resolved = resolve(project, inputs)?;
     let plans = plan_files(root, &resolved, inputs)?;
     let claude = plan_claude(root, &resolved, &plans, inputs)?;
+    let copilot = plan_copilot(root, &resolved, inputs)?;
     let mut applied = Vec::new();
     for plan in plans.iter().filter(|p| p.dirty()) {
         plan.apply()?;
@@ -903,7 +1018,11 @@ pub fn sync(
         c.apply()?;
         applied.extend(c.lines().into_iter().map(|l| format!("wrote {l}")));
     }
-    let to_ignore: Vec<&str> = files_after(&plans, claude.as_ref())
+    if let Some(c) = copilot.as_ref().filter(|c| c.dirty()) {
+        c.apply()?;
+        applied.push(format!("wrote {}", c.line()));
+    }
+    let to_ignore: Vec<&str> = files_after(&plans, claude.as_ref(), copilot.as_ref())
         .into_iter()
         .filter(|rel| needs_ignore(root, rel) == Some(true))
         .collect();
@@ -1021,9 +1140,13 @@ pub fn init(
         let file_root = read_root(&root.join(rel), toml_format)?;
         if let Some(map) = servers_ref(&file_root, &servers_path(kind, &file_root)) {
             names.extend(
-                map.keys()
-                    .filter(|n| inputs.registry.contains_key(*n))
-                    .cloned(),
+                map.iter()
+                    .filter(|(n, e)| {
+                        inputs.registry.contains_key(*n)
+                            && e["enabled"] != Value::Bool(false)
+                            && e["disabled"] != Value::Bool(true)
+                    })
+                    .map(|(n, _)| n.clone()),
             );
         }
     }
@@ -1321,6 +1444,60 @@ mod tests {
         );
         let rejected = check(&root, &narrower, &inp).unwrap();
         assert!(rejected.notes.iter().any(|n| n.contains("rejects docs")));
+    }
+
+    #[test]
+    fn excluded_global_servers_are_switched_off_where_the_harness_can() {
+        let (reg, prof) = (registry(), profiles());
+        let dir = tempfile::tempdir().unwrap();
+        let claude_json = dir.path().join("claude.json");
+        let mut inp = inputs(&reg, &prof);
+        inp.claude_json = &claude_json;
+        let read = |rel: &str| std::fs::read_to_string(dir.path().join(rel)).unwrap_or_default();
+        let json = |rel: &str| -> Value { serde_json::from_str(&read(rel)).unwrap() };
+        let project = ProjectConfig::parse("[mcps]\nexclude=['db']\n").unwrap();
+
+        sync(dir.path(), &project, &inp, false).unwrap();
+
+        let oc = json("opencode.json");
+        assert_eq!(oc["mcp"]["db"]["enabled"], false);
+        assert_eq!(oc["mcp"]["db"]["command"][1], "exec", "complete entry");
+        let grok = read(".grok/config.toml");
+        assert!(grok.contains("enabled = false"), "{grok}");
+        assert!(
+            grok.contains("exec") && !grok.contains("DB_TOKEN"),
+            "{grok}"
+        );
+        assert_eq!(
+            json(COPILOT_LOCAL_SETTINGS)["disabledMcpServers"],
+            serde_json::json!(["db"])
+        );
+        assert!(!dir.path().join(".agents/mcp_config.json").exists());
+        assert!(!check(dir.path(), &project, &inp).unwrap().is_drift());
+
+        // Selecting the server again switches it back on.
+        let back = ProjectConfig::parse("[mcps]\ninclude=['db']\n").unwrap();
+        sync(dir.path(), &back, &inp, false).unwrap();
+        assert!(json("opencode.json")["mcp"]["db"].get("enabled").is_none());
+        assert_eq!(
+            json(COPILOT_LOCAL_SETTINGS)["disabledMcpServers"],
+            serde_json::json!([])
+        );
+
+        // The nested OpenCode schema spells it `disabled`.
+        std::fs::write(
+            dir.path().join("opencode.json"),
+            r#"{"mcp":{"servers":{}}}"#,
+        )
+        .unwrap();
+        sync(dir.path(), &project, &inp, false).unwrap();
+        let entry = &json("opencode.json")["mcp"]["servers"]["db"];
+        assert_eq!(entry["disabled"], true);
+        assert!(entry.get("enabled").is_none(), "{entry}");
+
+        // Dropping the exclude removes the override.
+        sync(dir.path(), &ProjectConfig::default(), &inp, false).unwrap();
+        assert!(json("opencode.json")["mcp"]["servers"].get("db").is_none());
     }
 
     #[test]

@@ -185,7 +185,17 @@ maga project sync [--update]         # write MCP files, git-ignore them, install
 - **Ownership**: servers named by the project are (re)written, keeping any extra keys you added. Entries maga does not own are never touched; an unwanted entry is removed only if it is a `maga exec` stub or identical to what maga writes for a registry server. Files are never deleted. Harnesses disabled in `settings.toml` are skipped. A generated file already tracked by git is left out of `.gitignore` (maga says so).
 - **Skills** use the `skills` CLI project scope (no `-g`), run in the project root, so `skills-lock.json` is created and refreshed there. On a fresh clone with a lock file, `skills install` restores the locked versions first. Skills outside `project.toml` are never removed.
 - A server you turned off globally still works in a project that selects it, so `enabled = false` plus a project entry means "only here". A per-harness opt-out still applies.
-- Project config adds servers on top of your global ones. Only Claude Code can hide a global server per project (see below); the other harnesses have no per-project disable that maga could verify, so `exclude` there only keeps a server out of the project file.
+- Project config adds servers on top of your global ones. `[mcps] exclude` also turns a globally enabled server off for this project, where the harness documents a way to (checked 2026-12-26):
+
+| Harness | What `exclude` writes | Notes |
+| :--- | :--- | :--- |
+| **Claude Code** | `disabledMcpServers` in `~/.claude.json` | see below |
+| **GitHub Copilot CLI** | `disabledMcpServers` in `.github/copilot/settings.local.json` (git-ignored) | 1.0.70+, trusted folder, [docs](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) |
+| **OpenCode** | complete entry in `opencode.json` with `enabled: false`, or `disabled: true` if the file uses `mcp.servers` | 2.x replaces the global entry, 1.x merges; a `.opencode/` config overrides this file, [docs](https://opencode.ai/docs/mcp-servers/), [1.x docs](https://opencode.ai/v1/docs/mcp-servers) |
+| **Grok** | complete entry in `.grok/config.toml` with `enabled = false` | the project entry replaces the global one, [docs](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/07-mcp-servers.md) |
+| **Antigravity** | nothing: `exclude` only keeps the server out of the project file | no documented way to override a user-level server |
+
+  A server that is off globally gets no override. Selecting it in the project again removes the override. Excluded servers that reference `${VAR}` are written as `maga exec` stubs too.
 - **Claude Code per-project state** (`maga project check|sync`): Claude also tracks MCP state outside `.mcp.json`. Maga manages three lists and nothing else in them, preserving every other key:
   - `.claude/settings.local.json` `enabledMcpjsonServers`: servers maga writes to `.mcp.json` are approved here (no prompt; file is git-ignored; needs a trusted folder), and removed again when maga drops its own entry. A server you reject in `disabledMcpjsonServers` (local or shared settings) is reported, never overridden.
   - `~/.claude.json` `projects["<path>"].disabledMcpServers`: `[mcps] exclude` matches are added (turns a user-scope server off for this project); servers the project selects are removed from it (re-enabled). Names in neither set are untouched. This edits your global file, so run it while Claude Code is closed.

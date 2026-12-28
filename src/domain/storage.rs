@@ -253,6 +253,11 @@ impl StoragePaths {
         self.opencode_json.clone()
     }
 
+    /// Names of the servers maga left out of Claude Code's user scope on its last write.
+    fn claude_omitted_path(&self) -> PathBuf {
+        self.maga_dir().join(".claude.omitted")
+    }
+
     /// Directory holding `mcp.toml` (`~/.config/maga`).
     pub fn maga_dir(&self) -> PathBuf {
         self.mcp_toml
@@ -324,6 +329,19 @@ fn hand_edited_servers(mcp: &McpRegistry, baseline: &Path) -> BTreeSet<String> {
         .filter(|(name, cfg)| previous.mcps.get(*name).is_some_and(|old| old != *cfg))
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+/// Whether a sync leaves `server` running in `harness`.
+fn exported_enabled(
+    profiles: &ProfilesConfig,
+    active_profile: Option<&str>,
+    (name, server): (&str, &McpServerConfig),
+    harness: HarnessKind,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    profiles.is_server_active(active_profile, name)
+        && server.enabled_for_harness(harness)
+        && server.unresolved_env_vars(env).is_empty()
 }
 
 /// Inserts or updates `KEY="value"` lines in a dotenv file, keeping every other line.
@@ -524,6 +542,41 @@ impl LoadedConfigs {
         }
     }
 
+    /// Claude Code's user scope omits servers that are off, so their absence says nothing: stand
+    /// in with the catalog copy, or it would read as drift or as the user deleting them.
+    pub fn fill_omitted(&self, kind: HarnessKind, servers: &mut BTreeMap<String, McpServerConfig>) {
+        if kind != HarnessKind::Claude {
+            return;
+        }
+        for (name, server) in &self.mcp.mcps {
+            if self.claude.omitted.contains(name) || !server.enabled_for_harness(kind) {
+                servers
+                    .entry(name.clone())
+                    .or_insert_with(|| server.clone());
+            }
+        }
+    }
+
+    /// True when Claude Code's user scope does not list exactly the servers that are on for it.
+    pub fn claude_scope_is_stale(&self, env: &BTreeMap<String, String>) -> bool {
+        let active = self
+            .config
+            .active_profile
+            .as_deref()
+            .or(self.profiles.active.as_deref());
+        self.config.tools.claude.enabled
+            && self.mcp.mcps.iter().any(|(name, server)| {
+                let on = exported_enabled(
+                    &self.profiles,
+                    active,
+                    (name, server),
+                    HarnessKind::Claude,
+                    env,
+                );
+                on != self.claude.servers.contains_key(name)
+            })
+    }
+
     pub fn enabled_harness_servers(&self) -> Vec<(HarnessKind, BTreeMap<String, McpServerConfig>)> {
         HarnessKind::ALL
             .into_iter()
@@ -549,6 +602,7 @@ impl LoadedConfigs {
                 servers.retain(|name, server| {
                     !is_exec_stub(server, name) || self.mcp.mcps.contains_key(name)
                 });
+                self.fill_omitted(k, &mut servers);
                 (k, servers)
             })
             .collect()
@@ -684,13 +738,17 @@ impl LoadedConfigs {
         };
 
         let claude_path = paths.effective_claude_path(&config);
-        let claude = if config.tools.claude.enabled && claude_path.exists() {
+        let mut claude = if config.tools.claude.enabled && claude_path.exists() {
             let content = fs::read_to_string(&claude_path)
                 .map_err(|e| format!("Failed to read {}: {e}", claude_path.display()))?;
             ClaudeDocument::parse_json_str(&content)?
         } else {
             ClaudeDocument::default()
         };
+
+        claude.omitted = fs::read_to_string(paths.claude_omitted_path())
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default();
 
         let copilot_path = paths.effective_copilot_path(&config);
         let copilot = if config.tools.copilot.enabled && copilot_path.exists() {
@@ -967,8 +1025,6 @@ impl LoadedConfigs {
                 .iter()
                 .map(|(k, v)| {
                     let base = v.for_harness_export(is_windows);
-                    let profile_active = self.profiles.is_server_active(active_prof, k);
-                    let harness_enabled = v.enabled_for_harness(harness);
                     // A broken placeholder in an exported config is worse than a disabled
                     // server: harnesses would read raw ${VAR} and fail to connect.
                     let missing = base.unresolved_env_vars(env_ref);
@@ -987,7 +1043,8 @@ impl LoadedConfigs {
                     } else {
                         crate::domain::secrets::deliver(&base, harness, env_ref, &secrets_dir)
                     };
-                    let usable = profile_active && harness_enabled && missing.is_empty();
+                    let usable =
+                        exported_enabled(&self.profiles, active_prof, (k, v), harness, env_ref);
                     let mut exported = delivered.server;
                     exported.enabled = usable;
                     if missing.is_empty() {
@@ -1025,6 +1082,13 @@ impl LoadedConfigs {
             let claude_path = paths.effective_claude_path(&self.config);
             write_atomic_with_backup(&claude_path, &claude_str)?;
             self.claude = ClaudeDocument::parse_json_str(&claude_str)?;
+            self.claude.omitted = claude_servers
+                .into_iter()
+                .filter_map(|(name, server)| (!server.enabled).then_some(name))
+                .collect();
+            let list: Vec<&str> = self.claude.omitted.iter().map(String::as_str).collect();
+            fs::write(paths.claude_omitted_path(), list.join("\n"))
+                .map_err(|e| format!("Failed to record Claude Code's omitted servers: {e}"))?;
         }
 
         if self.config.tools.copilot.enabled {
@@ -1085,7 +1149,10 @@ impl LoadedConfigs {
             Some(&env_context),
             &self.pinned_servers,
         );
-        let exec_drift = self.exec_unconverged_harnesses();
+        let mut exec_drift = self.exec_unconverged_harnesses();
+        if self.claude_scope_is_stale(&env_context) && !exec_drift.contains(&HarnessKind::Claude) {
+            exec_drift.push(HarnessKind::Claude);
+        }
         if let crate::domain::reconcile::ConvergenceStatus::Converged = status
             && (any_missing_file || !exec_drift.is_empty())
         {
@@ -1140,6 +1207,7 @@ impl LoadedConfigs {
                 .any(McpServerConfig::has_literal_secrets)
             && !self.harness_has_resolved_secrets(&outcome.canonical, &env_context)
             && self.exec_unconverged_harnesses().is_empty()
+            && !self.claude_scope_is_stale(&env_context)
             && enabled_servers.iter().all(|(k, map)| {
                 crate::domain::reconcile::harness_maps_match_with_env(
                     &crate::domain::reconcile::follow_overrides(*k, map, &outcome.canonical),
@@ -2467,5 +2535,109 @@ url = "https://mcp.docs.astro.build/mcp"
             !claude.contains_key("orphan"),
             "orphan stub must not become canonical"
         );
+    }
+
+    /// Saves `on` (enabled) and `off` (disabled), then reloads from disk.
+    fn scope_fixture(paths: &StoragePaths) -> LoadedConfigs {
+        let mut off = McpServerConfig::new_stdio("off-cmd", vec![]);
+        off.enabled = false;
+        let canonical = BTreeMap::from([
+            (
+                "on".to_string(),
+                McpServerConfig::new_stdio("on-cmd", vec![]),
+            ),
+            ("off".to_string(), off),
+        ]);
+        LoadedConfigs::default()
+            .save_all(paths, &canonical)
+            .expect("save");
+        LoadedConfigs::load(paths).expect("load")
+    }
+
+    fn user_scope(paths: &StoragePaths) -> serde_json::Value {
+        let text = fs::read_to_string(&paths.claude_json).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["mcpServers"].clone()
+    }
+
+    fn converged(loaded: &LoadedConfigs, paths: &StoragePaths) -> bool {
+        matches!(
+            loaded.check_headless(paths),
+            crate::domain::reconcile::ConvergenceStatus::Converged
+        )
+    }
+
+    #[test]
+    fn claude_user_scope_omits_disabled_servers_without_reporting_drift() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::in_dir(dir.path());
+        let mut loaded = scope_fixture(&paths);
+
+        assert!(user_scope(&paths).get("off").is_none());
+        assert!(user_scope(&paths).get("on").is_some());
+        assert!(converged(&loaded, &paths));
+        assert!(!loaded.sync_headless(&paths, false).unwrap());
+
+        // A live reload keeps the omitted server instead of treating it as deleted.
+        let prev = loaded.mcp.mcps.clone();
+        let live = crate::domain::reconcile::reconcile_live_reload_harnesses(
+            &prev,
+            &prev,
+            &loaded.enabled_harness_servers(),
+        );
+        assert!(live.conflicts.is_empty());
+        assert_eq!(live.canonical, prev);
+    }
+
+    #[test]
+    fn claude_omitted_server_is_written_again_once_enabled_by_hand() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::in_dir(dir.path());
+        let mut loaded = scope_fixture(&paths);
+        // Claude is the only harness, where a wrong reading would delete the server.
+        for kind in HarnessKind::ALL {
+            loaded.config.tools.get_mut(kind).enabled = kind == HarnessKind::Claude;
+        }
+        loaded.save_config(&paths).unwrap();
+        loaded.mcp.mcps.get_mut("off").unwrap().enabled = true;
+        fs::write(&paths.mcp_toml, loaded.mcp.to_toml_string().unwrap()).unwrap();
+
+        let mut reloaded = LoadedConfigs::load(&paths).unwrap();
+        assert!(!converged(&reloaded, &paths));
+        assert!(reloaded.sync_headless(&paths, false).unwrap());
+        assert!(user_scope(&paths).get("off").is_some());
+        assert!(reloaded.mcp.mcps["off"].enabled);
+    }
+
+    #[test]
+    fn sync_removes_disabled_entries_left_by_older_versions_but_not_edited_ones() {
+        let dir = tempdir().unwrap();
+        let paths = StoragePaths::in_dir(dir.path());
+        scope_fixture(&paths);
+        // What an older maga left behind: the entry in user scope plus the disable toggle.
+        let write_legacy = |command: &str, disabled: &str| {
+            let text = fs::read_to_string(&paths.claude_json).unwrap();
+            let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+            doc["mcpServers"]["off"] = serde_json::json!({"type": "stdio", "command": command});
+            doc["disabledMcpServers"] = serde_json::from_str(disabled).unwrap();
+            fs::write(&paths.claude_json, doc.to_string()).unwrap();
+            let _ = fs::remove_file(dir.path().join(".claude.omitted"));
+        };
+
+        write_legacy("off-cmd", r#"["off"]"#);
+        let mut loaded = LoadedConfigs::load(&paths).unwrap();
+        assert!(!converged(&loaded, &paths));
+        assert!(loaded.sync_headless(&paths, false).unwrap());
+        assert!(user_scope(&paths).get("off").is_none());
+        assert_eq!(loaded.mcp.mcps["off"].command.as_deref(), Some("off-cmd"));
+        let backup = fs::read_to_string(dir.path().join(".claude.json.bak")).unwrap();
+        assert!(backup.contains("off-cmd"));
+
+        write_legacy("edited-by-hand", "[]");
+        let mut loaded = LoadedConfigs::load(&paths).unwrap();
+        assert!(matches!(
+            loaded.sync_headless(&paths, false),
+            Err(HeadlessSyncError::Conflicted(_))
+        ));
+        assert_eq!(user_scope(&paths)["off"]["command"], "edited-by-hand");
     }
 }

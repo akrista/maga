@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct ClaudeDocument {
     pub raw_root: Map<String, Value>,
     pub servers: BTreeMap<String, McpServerConfig>,
+    /// Catalog servers maga left out of user scope on its last write because they were off.
+    pub omitted: BTreeSet<String>,
 }
 
 impl ClaudeDocument {
@@ -58,6 +60,7 @@ impl ClaudeDocument {
         Ok(Self {
             raw_root: root,
             servers,
+            omitted: BTreeSet::new(),
         })
     }
 
@@ -174,7 +177,7 @@ impl ClaudeDocument {
         canonical: &BTreeMap<String, McpServerConfig>,
     ) -> Result<String, String> {
         let mut root = self.raw_root.clone();
-        let raw_mcp_names: BTreeSet<String> = root
+        let mut raw_mcp_names: BTreeSet<String> = root
             .get("mcpServers")
             .and_then(Value::as_object)
             .map(|m| {
@@ -184,8 +187,12 @@ impl ClaudeDocument {
             })
             .unwrap_or_default();
 
+        // Names maga left out earlier are still its own, so deleting one cleans its toggles.
+        raw_mcp_names.extend(self.omitted.iter().cloned());
+
+        // User scope loads in every folder, so a server that is off must not be listed at all.
         let mut mcp_servers = Map::new();
-        for (name, server) in canonical {
+        for (name, server) in canonical.iter().filter(|(_, s)| s.enabled) {
             mcp_servers.insert(name.clone(), serialize_claude_server(server));
         }
         root.insert("mcpServers".to_string(), Value::Object(mcp_servers));
@@ -203,12 +210,49 @@ impl ClaudeDocument {
                 }
                 if let Value::Object(env_obj) = env_val {
                     sync_mcp_toggle_arrays(env_obj, canonical, &self.servers, &raw_mcp_names, true);
+                    sync_local_scope(env_obj, canonical);
                 }
             }
         }
 
         serde_json::to_string_pretty(&root)
             .map_err(|e| format!("Failed to serialize Claude Code JSON: {e}"))
+    }
+}
+
+/// A `Preserve` server that is off in user scope but switched on for this project needs its
+/// definition in Claude's local scope (`projects.<path>.mcpServers`). Only an entry identical to
+/// maga's own is removed again.
+// ponytail: deleting a server from the catalog leaves its local copy; track written names if needed.
+fn sync_local_scope(
+    project: &mut Map<String, Value>,
+    canonical: &BTreeMap<String, McpServerConfig>,
+) {
+    for (name, server) in canonical {
+        if server.project_policy != ProjectPolicy::Preserve {
+            continue;
+        }
+        let listed = |key: &str| {
+            project
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+        };
+        let wanted =
+            !server.enabled && listed("enabledMcpServers") && !listed("disabledMcpServers");
+        let entry = serialize_claude_server(server);
+        if wanted {
+            if let Value::Object(local) = project
+                .entry("mcpServers".to_string())
+                .or_insert_with(|| Value::Object(Map::new()))
+            {
+                local.entry(name.clone()).or_insert(entry);
+            }
+        } else if let Some(Value::Object(local)) = project.get_mut("mcpServers")
+            && local.get(name) == Some(&entry)
+        {
+            local.remove(name);
+        }
     }
 }
 
@@ -632,5 +676,37 @@ mod tests {
         // obsolete-mcp was deleted -> purged from both arrays
         assert!(!disabled.contains(&json!("obsolete-mcp")));
         assert!(!enabled.contains(&json!("obsolete-mcp")));
+    }
+
+    #[test]
+    fn local_scope_holds_a_disabled_server_only_where_the_user_enabled_it() {
+        let mut server = McpServerConfig::new_stdio("off-cmd", vec![]);
+        server.enabled = false;
+        server.project_policy = ProjectPolicy::Preserve;
+        let canonical = BTreeMap::from([("off".to_string(), server)]);
+        let mut doc = ClaudeDocument::parse_json_str(
+            r#"{"projects": {"/a": {"enabledMcpServers": ["off"]}, "/b": {}}}"#,
+        )
+        .expect("parse");
+
+        let parse = |doc: &ClaudeDocument| -> Value {
+            serde_json::from_str(&doc.to_json_string(&canonical).expect("serialize")).expect("json")
+        };
+        let raw = parse(&doc);
+        assert!(raw["mcpServers"].get("off").is_none());
+        assert_eq!(
+            raw["projects"]["/a"]["mcpServers"]["off"]["command"],
+            "off-cmd"
+        );
+        assert!(raw["projects"]["/b"].get("mcpServers").is_none());
+
+        // Dropping the project override removes maga's local copy.
+        doc.raw_root = raw.as_object().expect("object").clone();
+        doc.raw_root["projects"]["/a"]["enabledMcpServers"] = json!([]);
+        assert!(
+            parse(&doc)["projects"]["/a"]["mcpServers"]
+                .get("off")
+                .is_none()
+        );
     }
 }

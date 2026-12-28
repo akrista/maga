@@ -69,6 +69,8 @@
 
 ## Supported Harnesses
 
+Claude Code's user scope (`mcpServers` in `~/.claude.json`) lists only the servers that are on for it: `maga sync` removes disabled ones (keeping the `.bak` backup), so they do not load in new folders. Their definitions stay in `mcp.toml`. To use one in a single repository, include it in `.maga/project.toml`. A per-project "enabled" override set in the TUI writes the definition to that project's local scope.
+
 | Harness | Config Key | Default MCP Config Path | Native Plugin Config & Discovery Paths | Preserved Harness Metadata |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity** | `antigravity` | `~/.gemini/config/mcp_config.json` (`"mcpServers"`) | `~/.gemini/config/config.json` (`"plugins"`), `~/.gemini/config/plugins/*` | Legacy `"serverUrl"` normalization, `"disabled": true` state, `"userSettings"` |

@@ -2300,11 +2300,13 @@ impl App {
         );
 
         let any_harness_out_of_sync = HarnessKind::ALL.into_iter().any(|kind| {
+            let mut servers = fresh.harness_servers(kind).clone();
+            fresh.fill_omitted(kind, &mut servers);
             fresh.config.tools.is_enabled(kind)
                 && (!harness_maps_match_with_env(
                     &crate::domain::reconcile::follow_overrides(
                         kind,
-                        fresh.harness_servers(kind),
+                        &servers,
                         &new_outcome.canonical,
                     ),
                     &new_outcome.canonical,
@@ -2321,6 +2323,7 @@ impl App {
                     .any(McpServerConfig::has_literal_secrets)
                 || fresh.harness_has_resolved_secrets(&new_outcome.canonical, &env_ctx)
                 || fresh.mcp_had_spaced_keys
+                || fresh.claude_scope_is_stale(&env_ctx)
                 || any_harness_out_of_sync);
 
         let changed = new_outcome.canonical != prev_canonical
@@ -3896,15 +3899,7 @@ impl App {
                         self.loaded
                             .claude
                             .toggle_project_server(&proj_path, &server_name);
-                        if let Some(ref paths) = self.paths {
-                            let p = paths.effective_claude_path(&self.loaded.config);
-                            if let Ok(content) =
-                                self.loaded.claude.to_json_string(&self.outcome.canonical)
-                            {
-                                let _ =
-                                    crate::domain::storage::write_atomic_with_backup(&p, &content);
-                            }
-                        }
+                        self.sync_to_disk(format!("Updated '{server_name}' for {proj_path}"));
                     }
                 }
                 self.mode = ActiveMode::MatrixModal {

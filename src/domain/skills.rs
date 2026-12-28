@@ -201,22 +201,28 @@ pub fn run_skills(args: &[String], cwd: &Path) -> Result<String, String> {
     ))
 }
 
-/// Last meaningful lines of CLI output, without box-drawing decoration. One line is not enough:
-/// runtimes print the cause first and end with their own version banner.
+/// The error line plus the last meaningful lines of CLI output, without box-drawing decoration.
+/// One line is not enough: Bun ends with its version banner and Node with a long stack trace.
 pub fn error_tail(text: &str) -> String {
     let clean = strip_ansi(text);
-    let mut lines: Vec<&str> = clean
+    let lines: Vec<&str> = clean
         .lines()
         .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "│■╰▶".contains(c)))
         .filter(|l| !l.is_empty())
-        .rev()
-        .take(5)
         .collect();
     if lines.is_empty() {
         return "unknown error".to_string();
     }
-    lines.reverse();
-    lines.join(" | ")
+    let start = lines.len().saturating_sub(5);
+    let cause = lines[..start]
+        .iter()
+        .find(|l| l.to_ascii_lowercase().starts_with("error"));
+    cause
+        .into_iter()
+        .chain(&lines[start..])
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Like [`run_skills`] but a non-zero exit is not an error: returns `(success, output)`, where
@@ -333,6 +339,8 @@ mod tests {
             "error: Cannot find module 'nostics' | Bun v1.5.0 (Windows x64)"
         );
         assert_eq!(error_tail(""), "unknown error");
+        let node = "Error: Cannot find package\n at a\n at b\n at c\n at d\n at e\nNode.js";
+        assert!(error_tail(node).starts_with("Error: Cannot find package | at b"));
     }
 
     fn skill(source: Option<&str>, scope: &str) -> InstalledSkill {

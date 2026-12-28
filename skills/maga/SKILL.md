@@ -21,7 +21,15 @@ names = ["skill-name"]
 [plugins]                # Claude Code and Copilot only
 include = ["name@marketplace"]
 exclude = []
+
+[servers.name]           # optional mcp.toml-shaped definition for teammates; env/headers only as ${VAR}
+transport = "stdio"
+command = "name-mcp"
 ```
+
+Personal overrides go in `.maga/project.local.toml` (`[mcps]`, `[plugins]`, `[harnesses]`; never commit it); it wins over `project.toml`.
+
+A server defined under `[servers]` but missing from the user's catalog is added only when the user answers yes to `maga project sync` in their own terminal. Do not add it for them; ask them to run it.
 
 ```bash
 maga project init                      # scaffold the file

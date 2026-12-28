@@ -735,6 +735,7 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
         Ok(w) => w,
         Err(e) => return fail(e),
     };
+    let mut catalog = loaded.mcp.clone();
     let inputs = project::Inputs {
         registry: &loaded.mcp.mcps,
         profiles: &loaded.profiles,
@@ -816,6 +817,17 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
             }
         }
         ProjectAction::Sync { update, .. } => {
+            let added = match offer_servers(&config, &inputs, &paths.mcp_toml, &mut catalog) {
+                Ok(lines) => lines,
+                Err(e) => return fail(e),
+            };
+            for line in added {
+                println!("  {line}");
+            }
+            let inputs = project::Inputs {
+                registry: &catalog.mcps,
+                ..inputs
+            };
             match project::sync(&root, &config, &inputs, update) {
                 Ok(out) => {
                     for line in &out.applied {
@@ -835,6 +847,38 @@ fn run_project_command(paths: &StoragePaths, action: ProjectAction) -> i32 {
     }
 }
 
+/// Asks about each server the project defines and the catalog lacks. Without a terminal to show
+/// the definition and take the answer, nothing is added and the report lists them as missing.
+fn offer_servers(
+    config: &domain::project::ProjectConfig,
+    inputs: &domain::project::Inputs,
+    catalog_path: &std::path::Path,
+    catalog: &mut domain::model::McpRegistry,
+) -> Result<Vec<String>, String> {
+    use crate::domain::project;
+    if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        return Ok(Vec::new());
+    }
+    let missing = project::resolve(config, inputs)?.missing;
+    project::add_missing_servers(config, &missing, catalog_path, catalog, &mut |definition| {
+        ask(&format!(
+            "{definition}Add it to your catalog, disabled globally? It can run on your machine."
+        ))
+    })
+}
+
+fn ask(question: &str) -> Result<bool, String> {
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// Saves a skill added to a project in the catalog: with `--save`, or after a yes on a terminal.
 fn offer_catalog(
     skills_toml: &std::path::Path,
@@ -849,15 +893,11 @@ fn offer_catalog(
         if !io::stdin().is_terminal() {
             return Ok(());
         }
-        eprint!(
-            "Save {} to the skills catalog (global = false)? [y/N] ",
+        let question = format!(
+            "Save {} to the skills catalog (global = false)?",
             entry.source
         );
-        let mut answer = String::new();
-        io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| e.to_string())?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        if !ask(&question)? {
             return Ok(());
         }
     }

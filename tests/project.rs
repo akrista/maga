@@ -361,3 +361,30 @@ fn missing_or_invalid_project_file_exits_3() {
     );
     assert!(!bad.repo().join(".mcp.json").exists());
 }
+
+#[test]
+fn without_a_terminal_definitions_are_reported_and_the_rest_still_syncs() {
+    let project = "[mcps]\ninclude = [\"docs\", \"tracker\"]\n\
+        [servers.tracker]\ntransport = \"stdio\"\ncommand = \"tracker-mcp\"\n";
+    let f = Fixture::new(Some(project), false);
+    std::fs::write(f.repo().join(".maga/project.local.toml"), "").unwrap();
+    std::fs::write(
+        f.repo().join(".gitignore"),
+        "# maga: generated MCP configs (references only, never committed)\n/old\n",
+    )
+    .unwrap();
+
+    let o = f.run(&["project", "sync"]);
+    let text = out(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("tracker: defined in project.toml"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(f.path("mcp.toml")).unwrap(),
+        REGISTRY
+    );
+    let written = f.read(".mcp.json");
+    assert!(written.contains("docs") && !written.contains("tracker"));
+    let ignore = f.read(".gitignore");
+    assert!(ignore.contains("/.maga/project.local.toml"), "{ignore}");
+    assert_eq!(ignore.matches("# maga:").count(), 1, "{ignore}");
+}

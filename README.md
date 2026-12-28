@@ -162,7 +162,21 @@ grok = false                    # opt a harness out of this project (MCP files a
 source = "owner/repo"
 names = ["a-skill"]
 ref = "v1.2"                    # pinned entries never update
+
+[servers.tracker]               # optional: same shape as an mcp.toml entry
+transport = "stdio"
+command = "tracker-mcp"
+env = { TRACKER_TOKEN = "${TRACKER_TOKEN}" }
 ```
+
+**Personal overrides**: `.maga/project.local.toml` (optional, `sync` git-ignores it) accepts `[mcps]`, `[plugins]` and `[harnesses]` and wins over `project.toml`: a local `exclude` drops a server or plugin the project includes, a local `include` brings back one it excludes.
+
+**Server definitions**: `[servers.<name>]` lets a teammate whose catalog lacks an included server set it up. A cloned repository is untrusted and a definition can run any command, so:
+
+- Only `maga project sync` on a terminal can add one, after showing the command, args, URL, env and headers and getting a `y`. Without a terminal or a yes nothing is added, the server is reported as missing and the rest still syncs. The MCP tools never add servers.
+- It is appended to your `mcp.toml` globally disabled. An entry you already have is never changed; `check` notes if it differs.
+- `env` and `headers` values must be `${VAR}` references (headers may start with `Bearer`, `Basic` or `Token`). Recognizable literal secrets in `args` or `url` are rejected too, but a bare positional token cannot be detected.
+- **Older maga versions reject a `project.toml` that has `[servers]`**, so upgrade everyone who shares the repository first.
 
 `maga project add <owner/repo[@skill][#ref]>` installs a skill at project scope and appends it to `project.toml`, keeping the file's comments and layout (nothing is recorded if the install fails). If the source is not in `skills.toml`, maga offers to save it there with `global = false`: it asks `y/N` on a terminal, `--save` / `--no-save` answer in advance, and without a terminal or a flag nothing is saved. `maga project sync --update` keeps it up to date like any other project skill.
 

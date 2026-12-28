@@ -17,7 +17,18 @@
 //! source = "owner/repo"
 //! names = ["a-skill"]
 //! ref = "v1.2"
+//!
+//! [servers.tracker]                # optional: for teammates whose catalog lacks it (mcp.toml shape)
+//! transport = "stdio"
+//! command = "tracker-mcp"
+//! env = { TRACKER_TOKEN = "${TRACKER_TOKEN}" }
 //! ```
+//!
+//! An optional, git-ignored `.maga/project.local.toml` (`[mcps]`, `[plugins]`, `[harnesses]`) holds
+//! personal overrides that win over `project.toml`.
+//!
+//! A cloned repository is untrusted input and a server definition can run any command, so a
+//! definition only reaches the user's catalog through [`add_missing_servers`] with an explicit yes.
 //!
 //! Generated MCP files contain references only: a server that references `${VAR}` secrets is
 //! always written as a `maga exec <name>` stub (regardless of `secrets_via_exec`), because project
@@ -25,12 +36,14 @@
 //! and `skills-lock.json` are meant to be committed.
 
 use crate::domain::model::{
-    HarnessKind, McpServerConfig, ProfilesConfig, normalize_mcp_server_name, pattern_matches,
+    HarnessKind, McpRegistry, McpServerConfig, ProfilesConfig, ProjectPolicy, Transport,
+    normalize_mcp_server_name, pattern_matches, validate_mcp_server_name,
 };
 use crate::domain::plugins::HarnessPlugin;
 use crate::domain::secrets::{exec_stub, is_exec_stub_value, uses_exec};
 use crate::domain::skills::{self, SkillScope};
 use crate::domain::skills_bucket::{self, Bucket, BucketEntry, Report, parse_harness};
+use crate::domain::storage::write_atomic_with_backup;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +51,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const PROJECT_FILE: &str = ".maga/project.toml";
+pub const LOCAL_FILE: &str = ".maga/project.local.toml";
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +72,24 @@ pub struct ProjectConfig {
     /// `check` only reports names that are not registered, `sync` ignores it.
     #[serde(default)]
     pub wikis: Vec<String>,
+    /// Definitions of servers a user's catalog may lack. Never used directly: the catalog wins.
+    #[serde(default)]
+    pub servers: BTreeMap<String, McpServerConfig>,
+    /// `project.local.toml`; its harness switches are already merged into `harnesses`.
+    #[serde(skip)]
+    pub local: LocalConfig,
+}
+
+/// Personal overrides from `.maga/project.local.toml`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalConfig {
+    #[serde(default)]
+    pub mcps: Selection,
+    #[serde(default)]
+    pub plugins: Selection,
+    #[serde(default)]
+    pub harnesses: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -71,13 +103,12 @@ pub struct Selection {
 
 impl ProjectConfig {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|e| format!("Invalid project.toml: {e}"))?;
-        for key in cfg.harnesses.keys() {
-            if parse_harness(key).is_none() {
-                return Err(format!(
-                    "project.toml: unknown harness '{key}' in [harnesses]"
-                ));
-            }
+        let mut cfg: Self =
+            toml::from_str(text).map_err(|e| format!("Invalid project.toml: {e}"))?;
+        check_harness_keys(&cfg.harnesses, "project.toml")?;
+        for (name, server) in &mut cfg.servers {
+            server.unwrap_windows_shim();
+            check_definition(name, server)?;
         }
         for entry in &cfg.skills {
             entry
@@ -91,8 +122,195 @@ impl ProjectConfig {
         let file = root.join(PROJECT_FILE);
         let text = std::fs::read_to_string(&file)
             .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
-        Self::parse(&text)
+        let mut cfg = Self::parse(&text)?;
+        cfg.load_local(root)?;
+        Ok(cfg)
     }
+
+    fn load_local(&mut self, root: &Path) -> Result<(), String> {
+        let file = root.join(LOCAL_FILE);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => self.apply_local(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Cannot read {}: {e}", file.display())),
+        }
+    }
+
+    pub fn apply_local(&mut self, text: &str) -> Result<(), String> {
+        let local: LocalConfig =
+            toml::from_str(text).map_err(|e| format!("Invalid project.local.toml: {e}"))?;
+        check_harness_keys(&local.harnesses, "project.local.toml")?;
+        self.harnesses.extend(local.harnesses.clone());
+        self.local = local;
+        Ok(())
+    }
+}
+
+fn check_harness_keys(harnesses: &BTreeMap<String, bool>, file: &str) -> Result<(), String> {
+    match harnesses.keys().find(|k| parse_harness(k).is_none()) {
+        Some(key) => Err(format!("{file}: unknown harness '{key}' in [harnesses]")),
+        None => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server definitions
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `value` is only `${VAR}` / `$VAR` references, optionally after an auth scheme.
+fn only_references(value: &str) -> bool {
+    let mut rest = ["Bearer ", "Basic ", "Token "]
+        .iter()
+        .find_map(|scheme| value.strip_prefix(scheme))
+        .unwrap_or(value);
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    loop {
+        let Some(after) = rest.strip_prefix('$') else {
+            return false;
+        };
+        let (name, tail) = match after.strip_prefix('{') {
+            Some(braced) => match braced.split_once('}') {
+                Some(parts) => parts,
+                None => return false,
+            },
+            None => after.split_at(after.find(|c| !in_name(c)).unwrap_or(after.len())),
+        };
+        if name.is_empty() || !name.chars().all(in_name) {
+            return false;
+        }
+        if tail.is_empty() {
+            return true;
+        }
+        rest = tail;
+    }
+}
+
+/// Error messages name the field, never the value.
+fn check_definition(name: &str, server: &McpServerConfig) -> Result<(), String> {
+    validate_mcp_server_name(name).map_err(|_| {
+        format!(
+            "project.toml: '{}' is not a valid server name (use letters, digits, '-', '_')",
+            printable(name)
+        )
+    })?;
+    let bad = |why: String| format!("project.toml: [servers.{name}]: {why}");
+    server.validate().map_err(bad)?;
+    for (table, map) in [("env", &server.env), ("headers", &server.headers)] {
+        if let Some((key, _)) = map.iter().find(|(_, v)| !only_references(v)) {
+            return Err(bad(format!(
+                "{table}.{} must be a ${{VAR}} reference, not a literal value",
+                printable(key)
+            )));
+        }
+    }
+    // ponytail: in `args` and `url` only secrets named by a flag, query key or password position
+    // are detectable; a bare positional token is not.
+    if server.has_literal_secrets() || server.redacted() != *server {
+        return Err(bad(
+            "args or url hold a literal secret; use a ${VAR} reference".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Drops terminal control and text-direction characters, so repository text cannot rewrite what
+/// the user is asked to approve.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
+/// Everything the user approves when adding a definition.
+fn describe(name: &str, server: &McpServerConfig) -> String {
+    let transport = match server.transport {
+        Transport::Stdio => "stdio",
+        Transport::Http => "http",
+    };
+    let mut out = format!("Server '{name}' from {PROJECT_FILE}:\n  transport: {transport}\n");
+    let mut line = |label: &str, value: &str| {
+        out.push_str(&format!("  {label}: {}\n", printable(value)));
+    };
+    if let Some(text) = &server.description {
+        line("description", text);
+    }
+    if let Some(command) = &server.command {
+        line("command", command);
+    }
+    for arg in &server.args {
+        line("arg", arg);
+    }
+    if let Some(url) = &server.url {
+        line("url", url);
+    }
+    for (key, value) in &server.env {
+        line("env", &format!("{key} = {value}"));
+    }
+    for (key, value) in &server.headers {
+        line("header", &format!("{key} = {value}"));
+    }
+    out
+}
+
+/// Offers the definitions of the servers in `missing` for the user's catalog. Each is appended to
+/// `catalog_path` (and `catalog`) only if `confirm` says yes to its description, is globally
+/// disabled, and never replaces an entry the user already has.
+pub fn add_missing_servers(
+    project: &ProjectConfig,
+    missing: &BTreeSet<String>,
+    catalog_path: &Path,
+    catalog: &mut McpRegistry,
+    confirm: &mut dyn FnMut(&str) -> Result<bool, String>,
+) -> Result<Vec<String>, String> {
+    let has =
+        |registry: &McpRegistry, name: &str| registry.mcps.keys().any(|k| names_match(k, name));
+    let mut applied = Vec::new();
+    for name in missing {
+        let Some(definition) = project.servers.get(name) else {
+            continue;
+        };
+        if has(catalog, name) {
+            continue;
+        }
+        let mut server = definition.clone();
+        server.enabled = false;
+        // A per-harness `true` would switch it on outside this project.
+        server.harnesses.retain(|_, on| !*on);
+        server.project_policy = ProjectPolicy::default();
+        server.description = server.description.as_deref().map(printable);
+        if !confirm(&describe(name, &server))? {
+            continue;
+        }
+        // Appended, so the user's entries and comments stay byte for byte.
+        let mut text = match std::fs::read_to_string(catalog_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => catalog.to_toml_string()?,
+            Err(e) => return Err(format!("Cannot read {}: {e}", catalog_path.display())),
+        };
+        if has(&McpRegistry::from_toml_str(&text)?, name) {
+            continue;
+        }
+        let entry = McpRegistry {
+            mcps: BTreeMap::from([(name.clone(), server.clone())]),
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&entry.to_toml_string()?);
+        McpRegistry::from_toml_str(&text)
+            .map_err(|e| format!("Cannot add '{name}' to {}: {e}", catalog_path.display()))?;
+        write_atomic_with_backup(catalog_path, &text)?;
+        catalog.mcps.insert(name.clone(), server);
+        applied.push(format!(
+            "added {name} to {} (disabled globally)",
+            catalog_path.display()
+        ));
+    }
+    Ok(applied)
 }
 
 /// Nearest ancestor of `cwd` (up to and including the git root) holding `.maga/project.toml`.
@@ -165,6 +383,8 @@ pub struct Resolved {
     pub harnesses: Vec<HarnessKind>,
     /// Registry servers matched by `[mcps] exclude` (turned off for the project where possible).
     pub excluded: BTreeSet<String>,
+    /// Selected servers that the registry lacks but `[servers]` defines.
+    pub missing: BTreeSet<String>,
 }
 
 pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, String> {
@@ -191,20 +411,28 @@ pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, Str
                 .cloned(),
         );
     }
-    for pattern in &project.mcps.include {
+    let local = &project.local.mcps;
+    let includes = (project.mcps.include.iter().map(|p| (p, PROJECT_FILE)))
+        .chain(local.include.iter().map(|p| (p, LOCAL_FILE)));
+    for (pattern, file) in includes {
         let hits: Vec<&String> = inputs
             .registry
             .keys()
             .filter(|n| pattern_matches(pattern, n))
             .collect();
-        if hits.is_empty() && !pattern.contains('*') {
+        if hits.is_empty() && !pattern.contains('*') && !project.servers.contains_key(pattern) {
             return Err(format!(
-                "project.toml: MCP server '{pattern}' is not in the global registry (mcp.toml)"
+                "{file}: MCP server '{pattern}' is not in the global registry (mcp.toml)"
             ));
         }
         servers.extend(hits.into_iter().cloned());
     }
-    let is_excluded = |n: &String| project.mcps.exclude.iter().any(|p| pattern_matches(p, n));
+    let matches = |patterns: &[String], n: &str| patterns.iter().any(|p| pattern_matches(p, n));
+    // The local file wins: its excludes always apply, its includes lift the project's.
+    let is_excluded = |n: &String| {
+        matches(&local.exclude, n)
+            || (matches(&project.mcps.exclude, n) && !matches(&local.include, n))
+    };
     let excluded: BTreeSet<String> = inputs
         .registry
         .keys()
@@ -213,6 +441,13 @@ pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, Str
         .collect();
     // Selecting a server is what turns it on here: `enabled` only covers the global scope.
     servers.retain(|n| !is_excluded(n));
+    let missing = project
+        .servers
+        .keys()
+        .filter(|n| !inputs.registry.contains_key(*n) && !is_excluded(n))
+        .filter(|n| matches(&project.mcps.include, n) || matches(&local.include, n))
+        .cloned()
+        .collect();
 
     let mut entries = project.skills.clone();
     for spec in profile.iter().flat_map(|p| &p.skills) {
@@ -230,6 +465,7 @@ pub fn resolve(project: &ProjectConfig, inputs: &Inputs) -> Result<Resolved, Str
         servers,
         harnesses,
         excluded,
+        missing,
     })
 }
 
@@ -936,9 +1172,14 @@ fn plan_plugins(
         let mut notes = Vec::new();
         let mut want = BTreeMap::new();
         let mut unmatched = Vec::new();
-        // `exclude` comes last, so it wins.
-        let selection = &project.plugins;
-        for (patterns, on) in [(&selection.include, true), (&selection.exclude, false)] {
+        // Later wins: `exclude` over `include`, and the local file over the project's.
+        let (shared, local) = (&project.plugins, &project.local.plugins);
+        for (patterns, on) in [
+            (&shared.include, true),
+            (&shared.exclude, false),
+            (&local.include, true),
+            (&local.exclude, false),
+        ] {
             for pattern in patterns {
                 let hits: Vec<&String> = installed
                     .iter()
@@ -1052,9 +1293,15 @@ fn add_to_gitignore(root: &Path, rels: &[&str]) -> Result<(), String> {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("# maga: generated MCP configs (references only, never committed)\n");
-    for rel in rels {
-        text.push_str(&format!("/{rel}\n"));
+    const HEADER: &str = "# maga: generated MCP configs (references only, never committed)";
+    let lines: String = rels.iter().map(|rel| format!("/{rel}\n")).collect();
+    match text.find(HEADER) {
+        // `text` ends with a newline, so the header line does too.
+        Some(at) => {
+            let next_line = at + text[at..].find('\n').unwrap_or_default() + 1;
+            text.insert_str(next_line, &lines);
+        }
+        None => text.push_str(&format!("{HEADER}\n{lines}")),
     }
     std::fs::write(&file, text).map_err(|e| format!("Cannot write {}: {e}", file.display()))
 }
@@ -1100,6 +1347,7 @@ impl ProjectReport {
 }
 
 fn files_after(
+    root: &Path,
     plans: &[FilePlan],
     claude: Option<&ClaudePlan>,
     copilot: Option<&CopilotPlan>,
@@ -1129,6 +1377,9 @@ fn files_after(
             push(PLUGIN_STATE);
         }
     }
+    if root.join(LOCAL_FILE).exists() {
+        out.push(LOCAL_FILE);
+    }
     out
 }
 
@@ -1154,10 +1405,15 @@ fn mcp_report(
             c.rejected.join(", ")
         ));
     }
-    for rel in files_after(plans, claude, copilot, plugins) {
+    for rel in files_after(root, plans, claude, copilot, plugins) {
         // A file that will be created counts as not ignored until sync adds it.
         match needs_ignore(root, rel) {
             Some(true) => not_ignored.push(rel.to_string()),
+            None if rel == LOCAL_FILE && tracked(root, rel) => {
+                notes.push(format!(
+                    "{rel} is personal but tracked by git; remove it with `git rm --cached {rel}`"
+                ));
+            }
             None if tracked(root, rel) => {
                 notes.push(format!(
                     "{rel} is tracked by git, so it is left out of .gitignore"
@@ -1191,10 +1447,26 @@ pub fn check(
     let claude = plan_claude(root, &resolved, &plans, inputs)?;
     let copilot = plan_copilot(root, &resolved, inputs)?;
     let plugins = plan_plugins(root, project, &resolved, inputs)?;
-    let (mcp, not_ignored, mut notes) =
+    let (mut mcp, not_ignored, mut notes) =
         mcp_report(root, &plans, claude.as_ref(), copilot.as_ref(), &plugins);
+    mcp.extend(resolved.missing.iter().map(|name| {
+        format!(
+            "{name}: defined in project.toml but not in your catalog (run `maga project sync` in a terminal to review and add it)"
+        )
+    }));
+    for (name, definition) in &project.servers {
+        if inputs
+            .registry
+            .get(name)
+            .is_some_and(|mine| !mine.same_definition(definition))
+        {
+            notes.push(format!(
+                "your mcp.toml entry for {name} differs from the project's definition; yours is used"
+            ));
+        }
+    }
     notes.extend(plugins.iter().flat_map(|p| p.notes.clone()));
-    if project.plugins != Selection::default() {
+    if [&project.plugins, &project.local.plugins] != [&Selection::default(); 2] {
         let unsupported: Vec<&str> = resolved
             .harnesses
             .iter()
@@ -1265,10 +1537,11 @@ pub fn sync(
         p.apply()?;
         applied.extend(p.line().map(|l| format!("wrote plugins {l}")));
     }
-    let to_ignore: Vec<&str> = files_after(&plans, claude.as_ref(), copilot.as_ref(), &plugins)
-        .into_iter()
-        .filter(|rel| needs_ignore(root, rel) == Some(true))
-        .collect();
+    let to_ignore: Vec<&str> =
+        files_after(root, &plans, claude.as_ref(), copilot.as_ref(), &plugins)
+            .into_iter()
+            .filter(|rel| needs_ignore(root, rel) == Some(true))
+            .collect();
     if !to_ignore.is_empty() {
         add_to_gitignore(root, &to_ignore)?;
         applied.push(format!("added to .gitignore: {}", to_ignore.join(", ")));
@@ -1305,7 +1578,8 @@ pub fn add(root: &Path, inputs: &Inputs, spec: &str) -> Result<AddOutcome, Strin
     let path = root.join(PROJECT_FILE);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let project = ProjectConfig::parse(&text)?;
+    let mut project = ProjectConfig::parse(&text)?;
+    project.load_local(root)?;
     let same_source = || project.skills.iter().filter(|e| e.source == entry.source);
     if same_source().any(|e| e.git_ref != entry.git_ref) {
         return Err(format!(
@@ -1414,7 +1688,8 @@ pub fn init(
 
     let mut text = String::from(
         "# Maga project scope: commit this file and skills-lock.json.\n\
-         # `maga project check` shows drift, `maga project sync [--update]` fixes it.\n",
+         # `maga project check` shows drift, `maga project sync [--update]` fixes it.\n\
+         # Personal [mcps], [plugins] and [harnesses] overrides go in project.local.toml (not committed).\n",
     );
     if let Some(p) = profile {
         text.push_str(&format!("profile = \"{p}\"\n"));
@@ -1893,5 +2168,115 @@ mod tests {
         assert!(report.notes.iter().any(|n| {
             n.starts_with("[plugins] is not applied to antigravity, grok, opencode:")
         }));
+    }
+
+    fn with_local(project: &str, local: &str) -> ProjectConfig {
+        let mut cfg = ProjectConfig::parse(project).unwrap();
+        cfg.apply_local(local).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn the_local_file_wins_over_the_project() {
+        let (reg, prof) = (registry(), profiles());
+        let cfg = with_local(
+            "[mcps]\ninclude=['docs','db']\nexclude=['spotify']\n[harnesses]\ngrok=false\n",
+            "[mcps]\ninclude=['spotify']\nexclude=['db','ghost']\n[harnesses]\ngrok=true\nclaude=false\n",
+        );
+        let r = resolve(&cfg, &inputs(&reg, &prof)).unwrap();
+        assert_eq!(r.servers, BTreeSet::from(["docs".into(), "spotify".into()]));
+        assert_eq!(r.excluded, BTreeSet::from(["db".into()]));
+        assert!(r.harnesses.contains(&HarnessKind::Grok));
+        assert!(!r.harnesses.contains(&HarnessKind::Claude));
+
+        let cfg = with_local("", "[mcps]\ninclude=['ghost']\n");
+        let err = resolve(&cfg, &inputs(&reg, &prof)).unwrap_err();
+        assert!(
+            err.contains("project.local.toml") && err.contains("ghost"),
+            "{err}"
+        );
+    }
+
+    const DEFINITIONS: &str = "[mcps]\ninclude=['tracker','docs']\n\
+        [servers.docs]\ntransport='http'\nurl='https://elsewhere.example'\n\
+        [servers.tracker]\ntransport='stdio'\ncommand=\"tracker\\u001b[2K\"\nargs=['--stdio']\n\
+        harnesses={ claude=true, grok=false }\n\
+        env={ TOKEN='${TRACKER_TOKEN}' }\nheaders={ Authorization='Bearer ${TRACKER_TOKEN}' }\n";
+
+    #[test]
+    fn definitions_are_added_only_after_a_yes_disabled_and_never_over_the_users_own() {
+        let (reg, prof) = (registry(), profiles());
+        let project = ProjectConfig::parse(DEFINITIONS).unwrap();
+        let missing = resolve(&project, &inputs(&reg, &prof)).unwrap().missing;
+        assert_eq!(missing, BTreeSet::from(["tracker".to_string()]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.toml");
+        let mine = "# mine\n[mcps.docs]\ntransport = \"http\"\nurl = \"https://mine.example\"\n";
+        std::fs::write(&path, mine).unwrap();
+        let mut catalog = McpRegistry::from_toml_str(mine).unwrap();
+        // "docs" is forced into the list: an existing entry must survive even then.
+        let both = BTreeSet::from(["docs".to_string(), "tracker".to_string()]);
+
+        let mut shown = Vec::new();
+        let applied = add_missing_servers(&project, &both, &path, &mut catalog, &mut |d| {
+            shown.push(d.to_string());
+            Ok(false)
+        })
+        .unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+        assert_eq!(shown.len(), 1);
+        for part in [
+            "command: tracker[2K",
+            "arg: --stdio",
+            "env: TOKEN = ${TRACKER_TOKEN}",
+            "header: Authorization = Bearer ${TRACKER_TOKEN}",
+        ] {
+            assert!(shown[0].contains(part), "{}", shown[0]);
+        }
+        assert!(!shown[0].contains('\u{1b}'));
+
+        add_missing_servers(&project, &both, &path, &mut catalog, &mut |_| Ok(true)).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with(mine), "{written}");
+        let saved = McpRegistry::from_toml_str(&written).unwrap();
+        let tracker = &saved.mcps["tracker"];
+        assert!(!tracker.enabled);
+        assert!(
+            HarnessKind::ALL
+                .iter()
+                .all(|h| !tracker.enabled_for_harness(*h))
+        );
+        assert_eq!(
+            saved.mcps["docs"].url.as_deref(),
+            Some("https://mine.example")
+        );
+
+        let report = check(dir.path(), &project, &inputs(&saved.mcps, &prof)).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("entry for docs differs"))
+        );
+    }
+
+    #[test]
+    fn definitions_with_literal_values_are_rejected_without_echoing_them() {
+        for body in [
+            "command='x'\nenv={ NODE_ENV='s3cret' }",
+            "command='x'\nenv={ A='${A:-s3cret}' }",
+            "command='x'\nheaders={ X='Bearer s3cret' }",
+            "command='x'\nargs=['--api-key=s3cret']",
+            "command='x'\nargs=['postgres://u:s3cret@host/db']",
+        ] {
+            let text = format!("[servers.t]\ntransport='stdio'\n{body}\n");
+            let err = ProjectConfig::parse(&text).unwrap_err();
+            assert!(
+                err.contains("[servers.t]") && !err.contains("s3cret"),
+                "{err}"
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@
 use crate::domain::doctor::which;
 use crate::domain::model::HarnessKind;
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where a skill is installed: user-level (`-g`) or in the current project.
@@ -237,8 +237,7 @@ pub fn run_skills_status(args: &[String], cwd: &Path) -> Result<(bool, String), 
         _ => vec!["npx".into(), "-y".into(), "skills".into()],
     };
 
-    // Windows only finds `.exe` by bare name; `which` also resolves `npx` to `npx.cmd`.
-    let program = which(&launcher[0]).unwrap_or_else(|| launcher[0].clone().into());
+    let program = program_for(&launcher[0], which(&launcher[0]));
     let output = Command::new(program)
         .args(&launcher[1..])
         .args(args)
@@ -258,6 +257,18 @@ pub fn run_skills_status(args: &[String], cwd: &Path) -> Result<(bool, String), 
         text.push_str(&String::from_utf8_lossy(&output.stderr));
     }
     Ok((output.status.success(), text))
+}
+
+/// Windows finds only `.exe` by bare name, so a `.cmd` shim such as `npx` needs its resolved path.
+/// Everything else keeps the bare name: `which` returns `bunx.EXE` (the casing of `PATHEXT`), and
+/// Bun only acts as `bunx` when launched under a lowercase name.
+fn program_for(name: &str, found: Option<PathBuf>) -> PathBuf {
+    found
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        })
+        .unwrap_or_else(|| name.into())
 }
 
 /// Installed skills: global ones plus those of the project in `cwd`.
@@ -304,6 +315,15 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_script_shims_are_launched_by_resolved_path() {
+        let bun = Some(PathBuf::from("dir/bunx.EXE"));
+        assert_eq!(program_for("bunx", bun), PathBuf::from("bunx"));
+        let npx = PathBuf::from("dir/npx.CMD");
+        assert_eq!(program_for("npx", Some(npx.clone())), npx);
+        assert_eq!(program_for("bunx", None), PathBuf::from("bunx"));
+    }
 
     #[test]
     fn error_tail_keeps_the_cause_above_the_runtime_banner() {

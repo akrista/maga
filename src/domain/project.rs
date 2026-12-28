@@ -1383,6 +1383,38 @@ fn files_after(
     out
 }
 
+/// Copilot CLI ignores a directory's `.github/mcp.json` when it also has a `.mcp.json`, so a
+/// server that only the former lists never loads.
+fn shadowed_copilot_note(root: &Path, plans: &[FilePlan]) -> Option<String> {
+    let copilot = plans.iter().find(|p| p.kind == HarnessKind::Copilot)?;
+    let claude = plans.iter().find(|p| p.kind == HarnessKind::Claude);
+    let (rel, toml_format) = project_file(HarnessKind::Claude);
+    let path = root.join(rel);
+    if !path.exists() && claude.is_none_or(|c| c.desired.is_empty()) {
+        return None;
+    }
+    let current = read_root(&path, toml_format).ok()?;
+    let current = servers_ref(&current, &["mcpServers"]);
+    let listed = |name: &String| {
+        claude.is_some_and(|c| c.desired.contains_key(name))
+            || (current.is_some_and(|m| m.contains_key(name))
+                && claude.is_none_or(|c| !c.stale.contains(name)))
+    };
+    let hidden: Vec<&str> = copilot
+        .desired
+        .keys()
+        .filter(|n| !listed(n))
+        .map(String::as_str)
+        .collect();
+    (!hidden.is_empty()).then(|| {
+        format!(
+            "Copilot CLI will not load {}: it ignores {} when {rel} exists and does not list them",
+            hidden.join(", "),
+            copilot.rel
+        )
+    })
+}
+
 fn mcp_report(
     root: &Path,
     plans: &[FilePlan],
@@ -1398,7 +1430,7 @@ fn mcp_report(
     mcp.extend(claude.map(ClaudePlan::lines).unwrap_or_default());
     mcp.extend(copilot.filter(|c| c.dirty()).map(CopilotPlan::line));
     let mut not_ignored = Vec::new();
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = shadowed_copilot_note(root, plans).into_iter().collect();
     if let Some(c) = claude.filter(|c| !c.rejected.is_empty()) {
         notes.push(format!(
             "Claude Code rejects {} (disabledMcpjsonServers); maga does not override that",
@@ -1963,6 +1995,28 @@ mod tests {
         );
         let rejected = check(&root, &narrower, &inp).unwrap();
         assert!(rejected.notes.iter().any(|n| n.contains("rejects docs")));
+    }
+
+    #[test]
+    fn a_server_only_copilot_lists_is_reported_as_shadowed_by_mcp_json() {
+        let (mut reg, prof) = (registry(), profiles());
+        reg.get_mut("db")
+            .unwrap()
+            .harnesses
+            .insert(HarnessKind::Claude, false);
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectConfig::parse("[mcps]\ninclude=['docs','db']\n").unwrap();
+        let inp = inputs(&reg, &prof);
+        let shadowed = |notes: &[String]| notes.iter().any(|n| n.contains("will not load db:"));
+
+        assert!(shadowed(&check(dir.path(), &project, &inp).unwrap().notes));
+        let synced = sync(dir.path(), &project, &inp, false).unwrap();
+        assert!(shadowed(&synced.report.notes));
+
+        // Without a `.mcp.json` Copilot reads its own file.
+        let only_db = ProjectConfig::parse("[mcps]\ninclude=['db']\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!shadowed(&check(dir.path(), &only_db, &inp).unwrap().notes));
     }
 
     #[test]

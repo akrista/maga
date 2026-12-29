@@ -350,15 +350,16 @@ pub struct Inputs<'a> {
     pub wikis: &'a BTreeSet<String>,
 }
 
-/// `owner/repo[@skill][#ref]` as used by profile `skills` lists and `maga project add`.
+/// `owner/repo[@skill][#ref]` or a git URL with the same suffixes, as used by profile `skills` lists and `maga project add`.
 fn parse_skill_spec(spec: &str) -> Result<BucketEntry, String> {
     let (rest, git_ref) = match spec.split_once('#') {
         Some((r, g)) => (r, Some(g.to_string())),
         None => (spec, None),
     };
-    let (source, names) = match rest.split_once('@') {
-        Some((s, n)) => (s.to_string(), vec![n.to_string()]),
-        None => (rest.to_string(), Vec::new()),
+    // `@skill` follows the last `/`; the `@` of `git@host:owner/repo` comes before it.
+    let (source, names) = match rest.rsplit_once('@') {
+        Some((s, n)) if !n.contains(['/', ':']) => (s.to_string(), vec![n.to_string()]),
+        _ => (rest.to_string(), Vec::new()),
     };
     let entry = BucketEntry {
         source,
@@ -1797,6 +1798,34 @@ mod tests {
     fn wikis() -> &'static BTreeSet<String> {
         static WIKIS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
         WIKIS.get_or_init(|| BTreeSet::from(["rockery".to_string()]))
+    }
+
+    #[test]
+    fn skill_specs_accept_git_urls_and_refuse_unsafe_ones() {
+        let url = "git@bitbucket.org:team/repo.git";
+        for source in [
+            url,
+            "ssh://git@bitbucket.org/team/repo.git",
+            "https://bitbucket.org/team/repo.git",
+            "owner/repo",
+        ] {
+            let plain = parse_skill_spec(source).expect(source);
+            assert_eq!(plain.source, source);
+            assert!(plain.names.is_empty(), "{source}");
+            let named = parse_skill_spec(&format!("{source}@a-skill#v1")).expect(source);
+            assert_eq!(named.source, source);
+            assert_eq!(named.names, ["a-skill"]);
+        }
+        for bad in [
+            "https://user:secret@bitbucket.org/team/repo",
+            "ssh://-oProxyCommand=x/repo",
+            "-u@host:repo",
+            "git@host:repo;calc",
+            "ext::sh -c calc",
+            "file:///etc/repo",
+        ] {
+            assert!(parse_skill_spec(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

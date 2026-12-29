@@ -171,7 +171,7 @@ fn errors_are_clear_and_exit_3() {
     assert_eq!(out.status.code(), Some(3));
     assert!(text(&out).1.contains("skills.toml"), "{:?}", text(&out));
 
-    let bad = Fixture::new(Some("[[skills]]\nsource = \"https://evil/x\"\n"));
+    let bad = Fixture::new(Some("[[skills]]\nsource = \"http://evil/x\"\n"));
     let out = bad.run(None, &["skills", "check"]);
     assert_eq!(out.status.code(), Some(3));
     assert!(text(&out).1.contains("invalid source"), "{:?}", text(&out));

@@ -55,6 +55,35 @@ fn safe_word(s: &str, extra: &[char]) -> bool {
         })
 }
 
+/// A git address the `skills` CLI clones itself (`git@host:path`, `ssh://`, `https://`), for
+/// hosts other than GitHub. Passwords are refused: these files get committed.
+fn git_url_ok(s: &str) -> bool {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:@~".contains(c))
+    {
+        return false;
+    }
+    let (authority, path) = if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("ssh://"))
+    {
+        match rest.split_once('/') {
+            Some(parts) => parts,
+            None => return false,
+        }
+    } else {
+        match s.split_once(':') {
+            Some((a, p)) if a.contains('@') => (a, p),
+            _ => return false,
+        }
+    };
+    let (user, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    // A leading `-` would be read as an option by git or ssh.
+    let plain = |v: &str| !v.starts_with('-') && !v.contains(['@', '/']);
+    !host.is_empty() && !path.is_empty() && plain(host) && plain(user) && !user.contains(':')
+}
+
 impl Bucket {
     pub fn parse(text: &str) -> Result<Self, String> {
         let bucket: Self = toml::from_str(text).map_err(|e| format!("Invalid skills.toml: {e}"))?;
@@ -83,8 +112,11 @@ impl BucketEntry {
             .source
             .split_once('/')
             .is_some_and(|(o, r)| safe_word(o, &[]) && safe_word(r, &[]) && o != ".." && r != "..");
-        if !repo_ok {
-            return Err(bad("source (expected owner/repo)", &self.source));
+        if !repo_ok && !git_url_ok(&self.source) {
+            return Err(bad(
+                "source (expected owner/repo or a git URL)",
+                &self.source,
+            ));
         }
         if let Some(n) = self.names.iter().find(|n| !safe_word(n, &[])) {
             return Err(bad("skill name", n));
@@ -142,7 +174,7 @@ impl BucketEntry {
             && (self.names.is_empty() || self.names.contains(&skill.name))
     }
 
-    /// `owner/repo` or `owner/repo#ref`, as `skills add` accepts it.
+    /// `source` or `source#ref`, as `skills add` accepts it.
     pub(crate) fn package(&self) -> String {
         match &self.git_ref {
             Some(r) => format!("{}#{r}", self.source),
@@ -519,7 +551,7 @@ mod tests {
         .unwrap();
         assert_eq!(ok.entries[0].git_ref.as_deref(), Some("v1.2"));
         for bad in [
-            "[[skills]]\nsource='https://x/y'\n",
+            "[[skills]]\nsource='http://x/y'\n",
             "[[skills]]\nsource='o/r'\nnames=['--all']\n",
             "[[skills]]\nsource='o/r'\nref='-x'\n",
             "[[skills]]\nsource='o/r'\nharnesses=['vim']\n",

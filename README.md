@@ -113,7 +113,7 @@ A thin wrapper over the [`skills`](https://skills.sh) CLI (`bunx skills`, fallin
 
 #### Skills bucket (`~/.config/maga/skills.toml`)
 
-Declare the skills you want on every harness; `maga skills` makes the machine match. Sources are `owner/repo` for the `skills` CLI (skills.sh discovers skills under a repo's top-level `skills/` dir).
+Declare the skills you want on every harness; `maga skills` makes the machine match. Sources are `owner/repo` (GitHub) or a git URL (`git@host:team/repo.git`, `ssh://…`, `https://…`, for private Bitbucket, GitLab and the like; your own git credentials are used) for the `skills` CLI (skills.sh discovers skills under a repo's top-level `skills/` dir).
 
 ```toml
 # strict = true          # also flag global skills that are not listed here

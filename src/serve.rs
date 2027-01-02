@@ -532,7 +532,9 @@ fn secret_values(paths: &StoragePaths) -> Vec<String> {
     let mut values = BTreeSet::new();
     let mut secret_names = BTreeSet::new();
     if let Ok(text) = std::fs::read_to_string(paths.maga_dotenv_path()) {
-        for (name, value) in parse_dotenv_str(&text) {
+        let mut dotenv = parse_dotenv_str(&text);
+        crate::domain::vault::expand(&mut dotenv, crate::domain::vault::get);
+        for (name, value) in dotenv {
             values.insert(value);
             secret_names.insert(name);
         }

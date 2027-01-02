@@ -675,6 +675,7 @@ pub fn load_env_context(search_paths: &[PathBuf]) -> BTreeMap<String, String> {
             env.extend(parsed);
         }
     }
+    crate::domain::vault::expand(&mut env, crate::domain::vault::get);
     env
 }
 

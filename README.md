@@ -401,6 +401,8 @@ Launches a server from `mcp.toml` with `${VAR}` placeholders resolved at launch,
 | 126 | Program found but cannot be executed, or an argument cannot be passed safely to a `.cmd`/`.bat` script |
 | other | Exit code of the server itself (these three values can also come from a server) |
 
+**OS keyring.** `maga secret import <VAR>` moves a value from `.env.local` into Windows Credential Manager, macOS Keychain or the Linux Secret Service, leaving `VAR="keyring:"` behind; `maga secret set <VAR>` stores a new one from a hidden prompt or stdin, and `maga secret remove <VAR>` deletes it. This removes the value from `.env.local` only: harnesses still receive it in their own files on sync unless they use exec mode. On Linux a Secret Service (GNOME Keyring, KWallet) must be running and unlocked, otherwise the variable is reported as missing.
+
 **Opt-in exec mode.** Set `secrets_via_exec = true` under `[tools.<harness>]` in `settings.toml` and every server (stdio or remote) that references `${VAR}`s is written as `<absolute path of this maga binary> exec <server>` with no env or secret-bearing args; `maga exec` resolves the values at launch. `maga` never removes existing `settings.json` `env` entries or literals: `--check`, `--sync` and the `check_drift`/`sync` tools report `plaintext secrets remain in <file>: N entries (names)` instead.
 
 

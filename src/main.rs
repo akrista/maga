@@ -147,6 +147,22 @@ enum Command {
         /// Server name as listed in mcp.toml.
         server: String,
     },
+    /// Keep a secret in the OS keyring instead of plain text in `.env.local`. Harnesses without
+    /// `secrets_via_exec` still receive the value in their own config files on sync.
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum SecretAction {
+    /// Store a value typed at a hidden prompt, or piped on stdin.
+    Set { name: String },
+    /// Move an existing `.env.local` value into the keyring.
+    Import { name: String },
+    /// Delete a value from the keyring and from `.env.local`.
+    Remove { name: String },
 }
 
 /// `maga wiki` actions. Exit codes: 0 converged, 1 drift, 3 error.
@@ -293,6 +309,7 @@ fn install_panic_hook() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cli = Cli::parse();
     let mut exec_server = None;
+    let mut secret_action = None;
     let mut skills_action = None;
     let mut project_action = None;
     let mut wiki_action = None;
@@ -304,6 +321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Command::Usage { days }) => usage_days = Some(days),
         Some(Command::Project { action }) => project_action = Some(action),
         Some(Command::Exec { server }) => exec_server = Some(server),
+        Some(Command::Secret { action }) => secret_action = Some(action),
         Some(Command::Skills { action }) => skills_action = Some(action),
         Some(Command::Update) => cli.update = true,
         Some(Command::CheckUpdate) => cli.check_update = true,
@@ -429,6 +447,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(action) = project_action {
         std::process::exit(run_project_command(&paths, action));
+    }
+
+    if let Some(action) = secret_action {
+        std::process::exit(run_secret_command(&paths, action));
     }
 
     // `maga exec`: stdout belongs to the launched server, so errors go to stderr only.
@@ -961,6 +983,67 @@ fn run_skills_command(paths: &StoragePaths, action: SkillsAction) -> i32 {
         }
         Err(e) => fail(e),
     }
+}
+
+/// `maga secret`: exit 0, or 3 on error. Values are never printed.
+fn run_secret_command(paths: &StoragePaths, action: SecretAction) -> i32 {
+    use crate::domain::vault;
+    let result = match &action {
+        SecretAction::Set { name } => {
+            read_secret(name).and_then(|value| vault::set(paths, name, &value))
+        }
+        SecretAction::Import { name } => vault::import(paths, name),
+        SecretAction::Remove { name } => vault::remove(paths, name),
+    };
+    match result {
+        Ok(()) => {
+            println!("\x1b[1;32m✓ maga secret:\x1b[0m done");
+            0
+        }
+        Err(e) => {
+            eprintln!("\x1b[1;31m✗ maga secret:\x1b[0m {e}");
+            3
+        }
+    }
+}
+
+/// Reads one line without echo from a terminal, or plainly from a pipe.
+fn read_secret(name: &str) -> Result<String, String> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::{BufRead, IsTerminal};
+
+    let fail = |e: std::io::Error| format!("cannot read the value: {e}");
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line).map_err(fail)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    eprint!("Value for {name} (hidden): ");
+    enable_raw_mode().map_err(fail)?;
+    let mut value = String::new();
+    let outcome = loop {
+        match read() {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
+                KeyCode::Enter => break Ok(()),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    break Err("cancelled".to_string());
+                }
+                KeyCode::Char(c) => value.push(c),
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                _ => {}
+            },
+            Ok(Event::Paste(text)) => value.push_str(&text),
+            Ok(_) => {}
+            Err(e) => break Err(fail(e)),
+        }
+    };
+    disable_raw_mode().map_err(fail)?;
+    eprintln!();
+    outcome.map(|()| value)
 }
 
 /// `maga doctor`: exit 0 when nothing required is missing, 1 otherwise, 3 on error.
